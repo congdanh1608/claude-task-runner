@@ -48,10 +48,10 @@ Test that a worker CLI can run and produce output:
 ~/.claude/scripts/task test <worker>
 ```
 
-For example, test the Gemini Flash model or Codex Luna:
+For example, test the Gemini Hydrogen low model or Codex Luna:
 
 ```bash
-~/.claude/scripts/task test flash
+~/.claude/scripts/task test gemini
 ~/.claude/scripts/task test luna
 ```
 

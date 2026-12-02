@@ -19,7 +19,7 @@ model_args() {
   case "$1" in
     codex) [ -n "${SMOKE_CODEX_MODEL:-}" ] && echo "--model $SMOKE_CODEX_MODEL" ;;
     opencode) [ -n "${SMOKE_OPENCODE_MODEL:-}" ] && echo "--model $SMOKE_OPENCODE_MODEL" ;;
-    gemini) echo "--model ${SMOKE_GEMINI_MODEL:-gemini-3.8-flash-low}" ;;
+    gemini) echo "--model ${SMOKE_GEMINI_MODEL:-gemini-4-hydrogen-low}" ;;
   esac
 }
 

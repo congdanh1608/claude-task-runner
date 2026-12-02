@@ -32,7 +32,7 @@ import time
 DEFAULT_MODELS = {
     "codex": "gpt-6-luna",
     "opencode": "opencode-go/deepseek-v4.1-flash",
-    "gemini": "gemini-3.8-flash-high",
+    "gemini": "gemini-4-hydrogen-low",
     "perch": "deepseek-flash-starter",
     "relay": "relay-sonnet",
 }
@@ -58,11 +58,12 @@ MODELS = {
 ROWS = {
     # Priority with everything on: Gemini, then Codex, then OpenCode, chatanywhere last.
     # Argon is last in review: ~280 s per model call, kept only so a pinned argon task resolves.
-    # Flash (agy) only reads and writes docs; Sonnet (agy) is pinned-only, its pool is tiny.
+    # Lightweight rows (search, inventory): Luna low -> paid DeepSeek -> Hydrogen low -> chatanywhere.
+    # Sonnet (agy) is pinned-only, its pool is tiny.
     # deepseek-free, perch-deepseek, and relay are explicitly named only (never in a row);
     # deepseek-free retries once on paid deepseek.
-    "search": ["flash", "luna", "deepseek", "chatanywhere"],
-    "inventory": ["flash", "luna", "deepseek", "chatanywhere"],
+    "search": ["luna", "deepseek", "hydrogen-low", "chatanywhere"],
+    "inventory": ["luna", "deepseek", "hydrogen-low", "chatanywhere"],
     "mechanical": ["hydrogen-low", "luna", "deepseek", "chatanywhere"],
     "code": ["hydrogen", "luna", "deepseek", "chatanywhere"],
     # Hard code (many files, debug without a test): Hydrogen high.
@@ -84,7 +85,7 @@ CHATANYWHERE_URL = "https://api.chatanywhere.org/v1"
 CHATANYWHERE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._/-]*)?$")
 CHATANYWHERE_QUOTA_FILE = "task-chatanywhere-quota.json"
 TWINS = {"deepseek-free": "deepseek"}
-OWNER_ONLY = ("deepseek-free", "sonnet", "perch-deepseek", "relay-sonnet", "relay-haiku", "relay-opus")
+OWNER_ONLY = ("flash", "deepseek-free", "sonnet", "perch-deepseek", "relay-sonnet", "relay-haiku", "relay-opus")
 ROW_OF_ALIAS = {"flash": "search", "luna": "code", "sol": "hard", "deepseek": "mechanical",
                 "hydrogen": "code", "hydrogen-low": "mechanical", "hydrogen-high": "deep", "argon": "review", "carbon": "review", "neon-medium": "hard", "carbon-high": "critical", "neon": "escalate",
                 "chatanywhere": "code",
@@ -103,9 +104,9 @@ EXIT_CODES = {"DONE": 0, "NEED-INPUT": 3, "FAIL": 1, "QUOTA": 4, "RUNNING": 5}
 MAX_REPLIES = 2
 STATUS_BODY_LINES = 10
 DEFAULT_LOCK_WAIT = 600
-TEST_ALIASES = ("luna", "sol", "chatanywhere", "flash", "hydrogen", "argon", "carbon", "sonnet", "codex", "opencode", "gemini", "perch",
+TEST_ALIASES = ("luna", "sol", "chatanywhere", "flash", "hydrogen", "hydrogen-low", "argon", "carbon", "sonnet", "codex", "opencode", "gemini", "perch",
                 "perch-deepseek", "deepseek-free", "relay-sonnet", "relay-haiku", "relay-opus", "relay")
-TEST_ALIAS_MAP = {"codex": "luna", "opencode": "deepseek", "gemini": "flash", "perch": "perch-deepseek",
+TEST_ALIAS_MAP = {"codex": "luna", "opencode": "deepseek", "gemini": "hydrogen-low", "perch": "perch-deepseek",
                   "relay": "relay-sonnet"}
 _UNSET = object()
 _REDACTION_VALUES = set()
@@ -285,7 +286,7 @@ def cmd_resolve(args):
 def display_name(reg):
     alias = reg.get("alias") or model_alias(reg.get("worker"), reg.get("model"))
     if not alias:
-        alias = {"codex": "luna", "opencode": "deepseek", "gemini": "flash",
+        alias = {"codex": "luna", "opencode": "deepseek", "gemini": "hydrogen-low",
                  "perch": "perch-deepseek"}.get(reg.get("worker"), "luna")
     return "%s - %s - %s" % (reg.get("worker", "worker"), alias, reg.get("id", "unknown"))
 

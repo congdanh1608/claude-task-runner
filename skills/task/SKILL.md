@@ -18,9 +18,9 @@ You are the coordinator. Workers (Codex, OpenCode, Gemini, Perch, and Relay) exe
 ## Worker table
 | Row (`--row`) | Work | Gemini | Codex (`--effort` default) | OpenCode |
 |---|---|---|---|---|
-| search | search, web research, long docs, screenshots | Flash medium | Luna low | DeepSeek |
-| search | light chores, read-only: gather the files and facts a brief needs (when that takes more than ~3 reads), triage a long log or a failed task's RAW log, check a screenshot against the spec, check dependency/SDK versions and changelogs, summarize a spec or report | Flash medium | Luna low | DeepSeek |
-| inventory | read-only listing with file:line, no reasoning: list settings, find usages, compare two repos, code map | Flash high | Luna low | DeepSeek |
+| search | search, web research, long docs, screenshots | Hydrogen low | Luna low | DeepSeek |
+| search | light chores, read-only: gather the files and facts a brief needs (when that takes more than ~3 reads), triage a long log or a failed task's RAW log, check a screenshot against the spec, check dependency/SDK versions and changelogs, summarize a spec or report | Hydrogen low | Luna low | DeepSeek |
+| inventory | read-only listing with file:line, no reasoning: list settings, find usages, compare two repos, code map | Hydrogen low | Luna low | DeepSeek |
 | mechanical | docs, test cases, deploy notes, changelogs, help/guides, scripts with clear input/output, pattern edits, renames | Hydrogen low | Luna low | DeepSeek |
 | mechanical | write tests for existing code (standalone builds/suites/analyzers go to Luna, below) | Hydrogen low | Luna low | DeepSeek |
 | mechanical | deploy, environment setup, multi-branch merges, ops on a server | Hydrogen low | Luna low | DeepSeek |
@@ -34,10 +34,10 @@ You are the coordinator. Workers (Codex, OpenCode, Gemini, Perch, and Relay) exe
 | escalate | hard bug: async/concurrency, ordering algebra, sync reconciliation; any task Carbon FAILed | Neon high | Sol high | DeepSeek |
 
 - Gemini effort is in the model name (Hydrogen low/medium/high, Carbon low/high, Neon medium/high). Codex effort comes from the row (the column above); `--effort low|medium|high|xhigh` overrides it. OpenCode has no effort.
-- **Priority with every default worker on: Gemini → Codex → OpenCode** (`chatanywhere` last); the row order above already follows it. A turned-off or out-of-quota worker falls to the next one in its row.
+- **Priority with every default worker on:** `search` and `inventory` run **Codex (`Luna low`) → OpenCode (`DeepSeek`) → Gemini (`Hydrogen low`)** (`chatanywhere` last); all other rows run **Gemini → Codex → OpenCode** (`chatanywhere` last where present). A turned-off or out-of-quota worker falls to the next one in its row.
 - **On FAIL or QUOTA** of a non-pinned task: re-run the same brief on the next enabled CLI in that order (`--model <next alias of the row>`; Codex keeps the row's `--effort`). When no CLI is left, stop and ask the owner. A pinned model never hops.
-- Hydrogen codes; Carbon high writes specs and plans and Neon medium reviews them (Carbon low reviews diffs); Neon high takes over when Carbon FAILs (Argon is slow and kept only for `--model argon --pinned`); Luna and DeepSeek are the Codex and OpenCode equivalents. Every coding brief ends with a self-check that includes "revert changes outside the brief". Flash only reads and writes docs: hand it light read-only chores instead of reading many files in main; never use it as a code fallback.
-- Run Argon and Carbon in the background and do not wait on them; Flash and independent DeepSeek tasks can run in parallel with other work.
+- Hydrogen codes (and Hydrogen low handles `search`/`inventory` when Codex and OpenCode are off); Carbon high writes specs and plans and Neon medium reviews them (Carbon low reviews diffs); Neon high takes over when Carbon FAILs (Argon is slow and kept only for `--model argon --pinned`); Luna and DeepSeek are the Codex and OpenCode equivalents. Every coding brief ends with a self-check that includes "revert changes outside the brief".
+- Run Argon and Carbon in the background and do not wait on them; independent `search`, `inventory`, and DeepSeek tasks can run in parallel with other work.
 - A DeepSeek task that runs tests or builds keeps the default `--timeout 1800`; never lower it.
 - One brief = one row. Split mixed work: inventory first, then reasoning on its output; data fix and device test apart; BE and FE apart; one task per unrelated bug.
 - When a CLI is off (`task off gemini` / `task on gemini`, same for `codex`, `opencode`):
@@ -45,10 +45,11 @@ You are the coordinator. Workers (Codex, OpenCode, Gemini, Perch, and Relay) exe
 | Off | Code, deep, review, hard, critical, escalate, mechanical rows run on | Search, inventory |
 |---|---|---|
 | Gemini | Codex (Luna, Sol), then OpenCode (code: Luna, DeepSeek) | Luna, then DeepSeek |
-| Codex | Gemini (Hydrogen, Carbon, Carbon high, Neon), then OpenCode (Argon last in review) | Flash |
-| OpenCode | Gemini, then Codex | Flash |
+| Codex | Gemini (Hydrogen, Carbon, Carbon high, Neon), then OpenCode (Argon last in review) | DeepSeek, then Hydrogen low |
+| OpenCode | Gemini, then Codex | Luna, then Hydrogen low |
 | Gemini + Codex | OpenCode (DeepSeek) | DeepSeek |
-| all three | Claude agents (Claude mode below) | none; ask the user |
+| Codex + OpenCode | Gemini (Hydrogen, Carbon, Carbon high, Neon) | Hydrogen low |
+| all three | Claude agents (Claude mode below) | none (or ChatAnywhere if on); ask the user |
 
 - A brief states the contract wherever a value is ambiguous (units, precision, ordering), so review rounds do not oscillate.
 
@@ -65,7 +66,7 @@ Hard rule for every brief and worker: no secrets and no sensitive files (credent
 A user-named model uses `--pinned`: no substitute. If it fails or is out of quota, stop and report the reason.
 
 ## Claude mode (Gemini, Codex and OpenCode all off)
-When `task workers` shows `gemini`, `codex` and `opencode` all off, the Hydrogen/Argon/Carbon/Luna/Sol/DeepSeek rows run as background Claude subagents (`Agent`, `run_in_background: true`, the same brief). Flash rows stay on `task`.
+When `task workers` shows `gemini`, `codex` and `opencode` all off, the Hydrogen/Argon/Carbon/Luna/Sol/DeepSeek rows run as background Claude subagents (`Agent`, `run_in_background: true`, the same brief). Search and inventory rows stay on `task` (ChatAnywhere if on, otherwise ask the user).
 
 | Row | `subagent_type` |
 |---|---|
@@ -81,8 +82,8 @@ Every `task start` / `task reply` is its own Bash call with `run_in_background: 
 1. Pick a short kebab-case id. Write the brief from `brief-template.md` to `.task/<id>.md` with the Write tool, then start with a plain `~/.claude/scripts/task start ...`; include its estimated duration. For a `--row` start, first run `~/.claude/scripts/task resolve <row>` and use its output plus ` - <id>` as the Bash description. In any Bash call, `rm`/`cp`/`mv`/redirect targets are literal paths, not `$VAR`. If `start` cannot read the brief, check it exists before retrying.
 2. A foreground start is for an estimated ≤5-minute task (review, SSH check, small fix) only when main has nothing else to do meanwhile. Set the Bash timeout to ≤10 minutes and `task --timeout` below the Bash timeout. Long or parallel tasks stay background.
    Background means the Bash tool with `run_in_background: true`; shell `&` hides the worker from `/tasks` and loses the completion notification. Parallel workers = several Bash calls in the same turn, one per worker.
-3. A retry or escalation uses `<id>-<new model short>` (e.g. `fix-login-crash-sol`). The display name is `{cli} - {model short} - {id}`. Set the Bash tool description to this display name for every `task start` and `task reply` call; for `--row` starts, use the output of `task resolve <row>` plus ` - <id>`. Start with `task start <id> <brief-file> --row search|inventory|code|review|hard|mechanical [--write] [--cwd DIR] [--timeout SEC] [--stall SEC] [--cmd-stall SEC] [--watch PATH ...]`. Or name a worker and model: `task start <cli> <id> <brief-file> --model M [--row ROW] [--pinned]`, where `M` can be a model short name (`luna`, `sol`, `chatanywhere`, `deepseek`, `deepseek-free`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `flash`, `hydrogen`, `argon`, `carbon`, `sonnet`) or a full model ID. `--pinned` keeps a named model fixed and blocks if it is off. `--write` runs in a git worktree `.worktrees/<id>` where the worker commits; read-only tasks run in the repo.
-   Independent tasks (no shared files, no order between them) start in the same turn as parallel background calls; tasks touching the same files run one after another. `gemini` worker tasks (Flash, Sonnet) may run in parallel; if parallel `gemini` runs fail or corrupt each other, set `TASK_AGY_SERIAL=1` to serialize them (waits up to `TASK_LOCK_WAIT`, default 600 s, then FAILs).
+3. A retry or escalation uses `<id>-<new model short>` (e.g. `fix-login-crash-sol`). The display name is `{cli} - {model short} - {id}`. Set the Bash tool description to this display name for every `task start` and `task reply` call; for `--row` starts, use the output of `task resolve <row>` plus ` - <id>`. Start with `task start <id> <brief-file> --row search|inventory|code|review|hard|mechanical [--write] [--cwd DIR] [--timeout SEC] [--stall SEC] [--cmd-stall SEC] [--watch PATH ...]`. Or name a worker and model: `task start <cli> <id> <brief-file> --model M [--row ROW] [--pinned]`, where `M` can be a model short name (`luna`, `sol`, `chatanywhere`, `deepseek`, `deepseek-free`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `hydrogen-low`, `hydrogen`, `argon`, `carbon`, `sonnet`) or a full model ID. `--pinned` keeps a named model fixed and blocks if it is off. `--write` runs in a git worktree `.worktrees/<id>` where the worker commits; read-only tasks run in the repo.
+   Independent tasks (no shared files, no order between them) start in the same turn as parallel background calls; tasks touching the same files run one after another. `gemini` worker tasks (Hydrogen, Sonnet) may run in parallel; if parallel `gemini` runs fail or corrupt each other, set `TASK_AGY_SERIAL=1` to serialize them (waits up to `TASK_LOCK_WAIT`, default 600 s, then FAILs).
 4. Do not poll. On the completion notification run `task status <id>`. Exit codes: `0` DONE, `3` NEED-INPUT, `1` FAIL, `4` QUOTA, `5` RUNNING, `2` usage error. `task list` shows all tasks.
 5. DONE: check the EVIDENCE against the done criteria (`git diff --stat` plus the reviewer's verdict; open a full hunk only where the report is unclear; for a worktree, merge it after review). NEED-INPUT: answer from what you know or ask the user, then `task reply <id> "<answer>"` (background, same session), using the task's display name as the Bash description. A prod-changing plan needs the user's approval before you reply.
    A `FAIL` beginning `killed: stall` is a watchdog limit, not a model failure; follow **Watchdog limits**.
@@ -118,9 +119,9 @@ Main stays thin: hand artifacts over as file paths, read reports not diffs, neve
 
 ## Limits
 - At most 2 `task reply` per task.
-- FAIL: except for `killed: stall` below, escalate once with a NEW id (`<id>-<new model short>`, e.g. `fix-login-crash-neon`): the next CLI in Gemini → Codex → OpenCode order for the same row (Hydrogen → Luna → DeepSeek); Carbon → Neon high, then Sol `high`, then DeepSeek; Flash → Hydrogen. The new brief carries the error and the evidence. A second FAIL: stop and tell the user.
+- FAIL: except for `killed: stall` below, escalate once with a NEW id (`<id>-<new model short>`, e.g. `fix-login-crash-neon`): the next CLI in row order (code/mechanical/deep: Hydrogen → Luna → DeepSeek; search/inventory: Luna → DeepSeek → Hydrogen low; review: Carbon → Neon high, then Sol `high`, then DeepSeek). The new brief carries the error and the evidence. A second FAIL: stop and tell the user.
 - QUOTA: stop and ask the user with options (check `task quota` first), never switch on your own: **A** another CLI still has quota → `task off <this one>` and rerun the brief; **B** all out → `task off` all three and rerun on the matching Claude agent; **C** pause until the reset (time from `task quota`).
-- Switches: `task workers` lists model and CLI state; `task off <name>` and `task on <name>` persist it for any CLI (`codex`, `opencode`, `gemini`, `perch`, `relay`) or model alias (`luna`, `sol`, `chatanywhere`, `deepseek-free`, `deepseek`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `flash`, `hydrogen`, `argon`, `carbon`, `sonnet`). Turning a CLI off disables all its models. Off models follow the row order; all-off and pinned-off starts block.
+- Switches: `task workers` lists model and CLI state; `task off <name>` and `task on <name>` persist it for any CLI (`codex`, `opencode`, `gemini`, `perch`, `relay`) or model alias (`luna`, `sol`, `chatanywhere`, `deepseek-free`, `deepseek`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `hydrogen-low`, `hydrogen`, `argon`, `carbon`, `sonnet`). Turning a CLI off disables all its models. Off models follow the row order; all-off and pinned-off starts block.
 - Never re-dispatch work whose result you have not read.
 
 ## Briefs
@@ -131,7 +132,7 @@ Main stays thin: hand artifacts over as file paths, read reports not diffs, neve
 
 Every brief states an estimated duration. For commands over 2 minutes, write output to a log passed with repeatable `--watch` and print progress at least every 60 seconds.
 
-Default `--stall`: 180 seconds for Luna, Flash, and DeepSeek; 300 seconds for Sol, Hydrogen, Argon and Carbon; 900 seconds for Perch. Start timeout defaults to 1800 seconds; reply timeout defaults to half the start timeout. An active command gets `--cmd-stall 1800` seconds without CPU, child, file, or watched-log activity before it is killed.
+Default `--stall`: 180 seconds for Luna and DeepSeek; 300 seconds for Sol, Hydrogen (including Hydrogen low/high), Argon and Carbon; 900 seconds for Perch. Start timeout defaults to 1800 seconds; reply timeout defaults to half the start timeout. An active command gets `--cmd-stall 1800` seconds without CPU, child, file, or watched-log activity before it is killed.
 
 | Task | normal | `--timeout` |
 |---|---:|---:|

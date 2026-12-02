@@ -306,6 +306,12 @@ class TestCommandTests(RunnerCase):
                 else:
                     self.assertIn("gemini-3.8-flash-low", argv)
 
+    def test_gemini_test_uses_hydrogen_low(self):
+        result = self.task("test", "gemini", FAKE_ANSWER="ok")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        argv = self.argv(1)
+        self.assertIn("gemini-4-hydrogen-low", argv)
+
     def test_owner_only_workers_are_pinned_and_relay_alias_resolves(self):
         reports = [self.report("relay-opus"), self.report("relay-opus"),
                    self.report("perch-deepseek"), self.report("perch-deepseek")]
@@ -446,8 +452,8 @@ class TestCommandTests(RunnerCase):
 
 class ResolveTests(RunnerCase):
     def test_resolve_rows_uses_default_cli_and_short_model(self):
-        for row, expected in (("search", "gemini - flash"),
-                              ("inventory", "gemini - flash"),
+        for row, expected in (("search", "codex - luna"),
+                              ("inventory", "codex - luna"),
                               ("mechanical", "gemini - hydrogen-low"),
                               ("code", "gemini - hydrogen"),
                               ("review", "gemini - carbon"),
@@ -502,9 +508,9 @@ class ResolveTests(RunnerCase):
         res = self.task("start", "opencode", "free-off-search", self.brief(), "--row", "search",
                         "--model", "opencode/deepseek-v4.1-flash-free", "--cwd", str(self.work))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("FALLBACK: deepseek-free off -> flash", res.stdout)
-        self.assertEqual(self.reg("free-off-search")["alias"], "flash")
-        self.assertEqual(self.reg("free-off-search")["model"], "gemini-3.8-flash-medium")
+        self.assertIn("FALLBACK: deepseek-free off -> luna", res.stdout)
+        self.assertEqual(self.reg("free-off-search")["alias"], "luna")
+        self.assertEqual(self.reg("free-off-search")["model"], "gpt-6-luna")
 
     def test_resolve_code_falls_back_gemini_then_codex_then_opencode(self):
         self.switches("gemini")
@@ -522,7 +528,8 @@ class ResolveTests(RunnerCase):
             self.assertEqual("gemini", clis[0], row)
             self.assertNotIn("flash", names, row)
             self.assertLess(clis.index("codex"), clis.index("opencode"), row)
-        self.assertEqual(["flash", "luna", "deepseek", "chatanywhere"], mod.ROWS["search"])
+        self.assertEqual(["luna", "deepseek", "hydrogen-low", "chatanywhere"], mod.ROWS["search"])
+        self.assertEqual(["luna", "deepseek", "hydrogen-low", "chatanywhere"], mod.ROWS["inventory"])
         self.assertEqual("claude-sonnet-5-5-medium", mod.MODELS["sonnet"][1])
         self.assertEqual({"hydrogen": "gemini-4-hydrogen-medium", "argon": "gemini-4-argon-low",
                           "carbon": "gemini-4-carbon-low"},
@@ -542,6 +549,38 @@ class ResolveTests(RunnerCase):
         self.assertFalse(self.state.exists())
         self.assertFalse((self.state.parent / "task-workers.json").exists())
         self.assertFalse((self.state.parent / "task-workers.json.lock").exists())
+
+    def test_lightweight_rows_routing_matrix(self):
+        mod = load_module()
+        scenarios = [
+            ("all_on", [], ("luna", "codex", "gpt-6-luna"), "codex - luna"),
+            ("gemini_opencode", ["codex"], ("deepseek", "opencode", "opencode-go/deepseek-v4.1-flash"), "opencode - deepseek"),
+            ("gemini_only", ["codex", "opencode"], ("hydrogen-low", "gemini", "gemini-4-hydrogen-low"), "gemini - hydrogen-low"),
+            ("gemini_codex", ["opencode"], ("luna", "codex", "gpt-6-luna"), "codex - luna"),
+            ("chatanywhere_only", ["gemini", "codex", "opencode"], ("chatanywhere", "codex", "gpt-6-luna"), "codex - chatanywhere"),
+            ("luna_disabled", ["luna"], ("deepseek", "opencode", "opencode-go/deepseek-v4.1-flash"), "opencode - deepseek"),
+            ("hydrogen_low_disabled", ["codex", "opencode", "hydrogen-low"], ("chatanywhere", "codex", "gpt-6-luna"), "codex - chatanywhere"),
+        ]
+        all_names = ("gemini", "codex", "opencode", "chatanywhere", "luna", "deepseek", "hydrogen-low")
+        for row in ("search", "inventory"):
+            for label, off_names, expected_tuple, expected_resolve in scenarios:
+                with self.subTest(row=row, scenario=label):
+                    for name in all_names:
+                        self.task("on", name)
+                    if off_names:
+                        self.switches(*off_names)
+                    res = self.task("resolve", row)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertEqual(res.stdout, expected_resolve + "\n")
+                    state = {name: name not in off_names for name in all_names}
+                    self.assertEqual(mod.resolve_row(row, state=state), expected_tuple)
+            with self.subTest(row=row, scenario="all_off"):
+                for name in all_names:
+                    self.task("on", name)
+                self.switches("gemini", "codex", "opencode", "chatanywhere")
+                res = self.task("resolve", row)
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("all workers for row %s are off" % row, res.stdout + res.stderr)
 
 
 class WorkerSwitchTests(RunnerCase):
@@ -623,7 +662,7 @@ class WorkerSwitchTests(RunnerCase):
         self.assertNotIn("running-without-id", result.stdout)
 
     def test_fallback_rows_and_skip_two_off_entries(self):
-        cases = [("search", "flash", "luna", "gpt-6-luna"),
+        cases = [("search", "luna", "deepseek", "opencode-go/deepseek-v4.1-flash"),
                  ("code", "hydrogen", "luna", "gpt-6-luna"),
                  ("review", "carbon", "sol", "gpt-6.1-sol"),
                  ("hard", "neon-medium", "sol", "gpt-6.1-sol"),
@@ -648,25 +687,25 @@ class WorkerSwitchTests(RunnerCase):
         self.assertIn("FALLBACK: hydrogen-low off -> deepseek", res.stdout)
         self.assertEqual(self.reg("skip")["alias"], "deepseek")
 
-    def test_search_row_uses_flash_low(self):
+    def test_search_row_uses_luna_low(self):
         res = self.task("start", "search-low", self.brief(), "--row", "search", "--cwd", str(self.work))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(self.reg("search-low")["model"], "gemini-3.8-flash-medium")
+        self.assertEqual(self.reg("search-low")["model"], "gpt-6-luna")
 
-    def test_inventory_row_uses_flash_high_then_luna(self):
+    def test_inventory_row_uses_luna_low_then_deepseek(self):
         res = self.task("start", "inv", self.brief(), "--row", "inventory", "--cwd", str(self.work))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(self.reg("inv")["model"], "gemini-3.8-flash-high")
-        self.switches("flash")
+        self.assertEqual(self.reg("inv")["model"], "gpt-6-luna")
+        self.switches("luna")
         res = self.task("start", "inv-off", self.brief(), "--row", "inventory", "--cwd", str(self.work))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(self.reg("inv-off")["model"], "gpt-6-luna")
+        self.assertEqual(self.reg("inv-off")["model"], "opencode-go/deepseek-v4.1-flash")
 
     def test_explicit_gemini_cli_search_uses_low_and_code_fallback_uses_sonnet(self):
         search = self.task("start", "gemini", "gemini-search", self.brief(), "--row", "search",
                            "--cwd", str(self.work))
         self.assertEqual(search.returncode, 0, search.stdout + search.stderr)
-        self.assertEqual(self.reg("gemini-search")["model"], "gemini-3.8-flash-medium")
+        self.assertEqual(self.reg("gemini-search")["model"], "gemini-4-hydrogen-low")
         self.switches("luna", "hydrogen")
         code = self.task("start", "codex", "code-flash", self.brief(), "--row", "code", "--model",
                          "gpt-6-luna", "--cwd", str(self.work))
@@ -674,13 +713,19 @@ class WorkerSwitchTests(RunnerCase):
         self.assertEqual(self.reg("code-flash")["model"], "opencode-go/deepseek-v4.1-flash")
         self.assertEqual(self.reg("code-flash")["alias"], "deepseek")
 
-    def test_search_fallback_to_flash_uses_low(self):
+    def test_search_fallback_to_deepseek_and_hydrogen_low(self):
         self.switches("luna")
         result = self.task("start", "codex", "search-fallback", self.brief(), "--row", "search",
                            "--model", "gpt-6-luna", "--cwd", str(self.work))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("FALLBACK: luna off -> flash", result.stdout)
-        self.assertEqual(self.reg("search-fallback")["model"], "gemini-3.8-flash-medium")
+        self.assertIn("FALLBACK: luna off -> deepseek", result.stdout)
+        self.assertEqual(self.reg("search-fallback")["model"], "opencode-go/deepseek-v4.1-flash")
+        self.switches("deepseek")
+        result2 = self.task("start", "codex", "search-fallback-2", self.brief(), "--row", "search",
+                            "--model", "gpt-6-luna", "--cwd", str(self.work))
+        self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
+        self.assertIn("FALLBACK: luna off -> hydrogen-low", result2.stdout)
+        self.assertEqual(self.reg("search-fallback-2")["model"], "gemini-4-hydrogen-low")
 
     def test_mechanical_row_never_falls_back_to_flash(self):
         self.switches("hydrogen-low", "luna", "deepseek")
@@ -718,7 +763,7 @@ class WorkerSwitchTests(RunnerCase):
         self.assertEqual(self.reg("explicit-high")["model"], "gemini-3.8-flash-high")
 
     def test_all_off_and_pinned_off_block(self):
-        self.switches("flash", "luna", "sol", "deepseek-free", "deepseek", "chatanywhere")
+        self.switches("hydrogen-low", "luna", "sol", "deepseek-free", "deepseek", "chatanywhere")
         all_off = self.task("start", "blocked", self.brief(), "--row", "search", "--cwd", str(self.work))
         self.assertEqual(all_off.returncode, 2)
         self.assertIn("BLOCKED: all workers for row search are off", all_off.stdout)
@@ -1251,9 +1296,9 @@ class AdapterTests(RunnerCase):
                                         "gemini-3.8-flash-low", "--output-format", "stream-json",
                                         "--dangerously-skip-permissions"])
 
-    def test_search_row_defaults_to_flash_medium(self):
+    def test_gemini_defaults_to_hydrogen_low(self):
         self.assertEqual(self.start("gemini", "g2").returncode, 0)
-        self.assertEqual(self.reg("g2")["model"], "gemini-3.8-flash-medium")
+        self.assertEqual(self.reg("g2")["model"], "gemini-4-hydrogen-low")
 
     def test_gemini_default_runs_parallel_without_lock(self):
         self.logs.mkdir(parents=True)
