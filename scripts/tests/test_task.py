@@ -562,25 +562,27 @@ class ResolveTests(RunnerCase):
             ("hydrogen_low_disabled", ["codex", "opencode", "hydrogen-low"], ("chatanywhere", "codex", "gpt-6-luna"), "codex - chatanywhere"),
         ]
         all_names = ("gemini", "codex", "opencode", "chatanywhere", "luna", "deepseek", "hydrogen-low")
-        for row in ("search", "inventory"):
-            for label, off_names, expected_tuple, expected_resolve in scenarios:
-                with self.subTest(row=row, scenario=label):
+        with unittest.mock.patch.dict(os.environ, {"TASK_STATE_DIR": str(self.state),
+                                                   "HOME": str(Path(self.tmp.name) / "home")}):
+            for row in ("search", "inventory"):
+                for label, off_names, expected_tuple, expected_resolve in scenarios:
+                    with self.subTest(row=row, scenario=label):
+                        for name in all_names:
+                            self.task("on", name)
+                        if off_names:
+                            self.switches(*off_names)
+                        res = self.task("resolve", row)
+                        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                        self.assertEqual(res.stdout, expected_resolve + "\n")
+                        self.assertEqual(mod.resolve_row(row, state=mod.worker_switches(readonly=True)),
+                                         expected_tuple)
+                with self.subTest(row=row, scenario="all_off"):
                     for name in all_names:
                         self.task("on", name)
-                    if off_names:
-                        self.switches(*off_names)
+                    self.switches("gemini", "codex", "opencode", "chatanywhere")
                     res = self.task("resolve", row)
-                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                    self.assertEqual(res.stdout, expected_resolve + "\n")
-                    state = {name: name not in off_names for name in all_names}
-                    self.assertEqual(mod.resolve_row(row, state=state), expected_tuple)
-            with self.subTest(row=row, scenario="all_off"):
-                for name in all_names:
-                    self.task("on", name)
-                self.switches("gemini", "codex", "opencode", "chatanywhere")
-                res = self.task("resolve", row)
-                self.assertEqual(res.returncode, 2)
-                self.assertIn("all workers for row %s are off" % row, res.stdout + res.stderr)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertIn("all workers for row %s are off" % row, res.stdout + res.stderr)
 
 
 class WorkerSwitchTests(RunnerCase):
@@ -691,11 +693,13 @@ class WorkerSwitchTests(RunnerCase):
         res = self.task("start", "search-low", self.brief(), "--row", "search", "--cwd", str(self.work))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.reg("search-low")["model"], "gpt-6-luna")
+        self.assertIn('model_reasoning_effort="low"', " ".join(self.argv(1)))
 
     def test_inventory_row_uses_luna_low_then_deepseek(self):
         res = self.task("start", "inv", self.brief(), "--row", "inventory", "--cwd", str(self.work))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.reg("inv")["model"], "gpt-6-luna")
+        self.assertIn('model_reasoning_effort="low"', " ".join(self.argv(1)))
         self.switches("luna")
         res = self.task("start", "inv-off", self.brief(), "--row", "inventory", "--cwd", str(self.work))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
