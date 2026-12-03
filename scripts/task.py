@@ -116,6 +116,7 @@ SESSION_KEYS = {
 STATES = ("RUNNING", "DONE", "NEED-INPUT", "FAIL", "QUOTA")
 EXIT_CODES = {"DONE": 0, "NEED-INPUT": 3, "FAIL": 1, "QUOTA": 4, "RUNNING": 5}
 MAX_REPLIES = 2
+RELAY_AUTOCOMPACT_TOKENS = {"relay-haiku": 160000}
 MAX_CONCURRENT_L2 = 4
 MAX_TREE_TURNS = 12
 TREE_QUOTA_FLOOR_PCT = 20
@@ -932,8 +933,9 @@ def chatanywhere_flags():
 
 def build_argv(worker, model, dirpath, session, message, start, effort=None, write=False, alias=None):
     if worker == "codex":
-        # Workers compact at 250k; the interactive Codex config is left alone.
-        extra = ["-c", "model_auto_compact_token_limit=250000"]
+        # Workers compact at 250k (217.6k for 272k chatanywhere); interactive config is left alone.
+        limit = _load_sibling("task_compaction.py").codex_compact_limit(alias)
+        extra = ["-c", "model_auto_compact_token_limit=%d" % limit]
         if alias == CHATANYWHERE:
             extra += chatanywhere_flags()
         extra += ["-c", 'model_reasoning_effort="%s"' % effort] if effort else []
@@ -970,7 +972,10 @@ def build_argv(worker, model, dirpath, session, message, start, effort=None, wri
             argv += ["--effort", effort]
         if not start and session:
             argv += ["--resume", session]
-        argv += [message]
+        autocompact = RELAY_AUTOCOMPACT_TOKENS.get(
+            alias, _load_sibling("task_compaction.py").relay_autocompact_tokens(alias)
+        )
+        argv += ["--autocompact", str(autocompact), message]
         return argv
     tail = ["--model", model, "--output-format", "stream-json", "--dangerously-skip-permissions"]
     if start:
@@ -1555,6 +1560,14 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
         repo_root = resolve_repo_root(work_dir(reg))
         if repo_root is not None:
             child_env["TASK_REPO_ROOT"] = repo_root
+        oc_unknown = False
+        if worker == "opencode":
+            compaction = _load_sibling("task_compaction.py")
+            oc_cfg, oc_unknown = compaction.opencode_compaction_env(reg.get("model") or reg.get("alias"))
+            child_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(oc_cfg)
+        if worker == "perch":
+            compaction = _load_sibling("task_compaction.py")
+            child_env["PERCH_CLI_SETTINGS_DIR"] = compaction.ensure_perch_settings_dir(workers_state_dir())
         if reg.get("alias") == CHATANYWHERE:
             key_cmd = os.environ.get("TASK_CHATANYWHERE_KEY_CMD")
             command = shlex.split(key_cmd) if key_cmd else ["security", "find-generic-password", "-s",
@@ -1589,6 +1602,13 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
             os.chmod(child_env["CLAUDE_CONFIG_DIR"], 0o700)
         out_path = reg["raw_log"]
         err_path = out_path + ".err"
+        if worker == "opencode" and oc_unknown:
+            os.makedirs(os.path.dirname(err_path), exist_ok=True)
+            with open(err_path, "a") as err_handle:
+                err_handle.write(
+                    "WARN: opencode model %s has unknown context window; using compaction.auto=true only\n"
+                    % (reg.get("model") or reg.get("alias") or "unknown")
+                )
         out_off, err_off = file_size(out_path), file_size(err_path)
         baseline = _worktree_snapshot(work_dir(reg))
         run["log_start"] = out_off
@@ -1704,6 +1724,26 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
                 if provider:
                     return finish(reg, "FAIL", {"state": "FAIL", "answer": "provider error: " + provider})
             report["evidence"] = "worker exit code %s" % detail
+        compaction = _load_sibling("task_compaction.py")
+        lacks_native = (
+            (worker == "gemini" and not compaction.GEMINI_NATIVE_COMPACT_CONFIRMED)
+            or (worker == "opencode" and oc_unknown)
+        )
+        if lacks_native:
+            prompt_file = os.path.join(log_dir(), reg["id"] + ".prompt")
+            est = compaction.estimate_session_tokens(
+                worker,
+                out_path,
+                session_log_start=reg.get("session_log_start", 0),
+                prompt_path=prompt_file if os.path.isfile(prompt_file) else None,
+                prompt_bytes=len(message.encode("utf-8")),
+            )
+            limit = compaction.compaction_threshold(reg.get("alias"), worker)
+            if est >= limit and not reg.get("compaction_warned"):
+                warn_line = compaction.format_compaction_warning(worker, reg["id"], limit)
+                with open(err_path, "a") as err_handle:
+                    err_handle.write(warn_line + "\n")
+                reg["compaction_warned"] = True
         return finish(reg, report["state"], report)
     finally:
         for sig, handler in old_handlers.items():
@@ -2156,6 +2196,47 @@ def twin_hop(reg, pinned, prompt, args):
     return True
 
 
+def _prepare_reply_compaction(reg, message):
+    """Run Gemini pre-reply compact or build fresh-session rollover when threshold exceeded."""
+    compaction = _load_sibling("task_compaction.py")
+    worker = reg["worker"]
+    alias = reg.get("alias") or model_alias(worker, reg["model"])
+    oc_unknown = worker == "opencode" and compaction.opencode_compaction_env(reg.get("model") or alias)[1]
+    if worker != "gemini" and not oc_unknown:
+        return False, message, None
+    limit = compaction.compaction_threshold(alias, worker)
+    prompt_file = os.path.join(log_dir(), reg["id"] + ".prompt")
+    est = compaction.estimate_session_tokens(
+        worker,
+        reg.get("raw_log"),
+        session_log_start=reg.get("session_log_start", 0),
+        prompt_path=prompt_file if os.path.isfile(prompt_file) else None,
+    )
+    if not reg.get("compaction_warned") and est < limit:
+        return False, message, None
+    if worker == "gemini" and compaction.GEMINI_NATIVE_COMPACT_CONFIRMED:
+        old_session = reg["session"]
+        if compaction.gemini_pre_reply_compact(old_session):
+            return False, message, old_session
+        err_path = (reg.get("raw_log") or os.path.join(log_dir(), reg["id"] + ".log")) + ".err"
+        os.makedirs(os.path.dirname(err_path), exist_ok=True)
+        with open(err_path, "a") as err_handle:
+            err_handle.write("WARN: gemini compaction failed for session %s; rolling over\n" % old_session)
+    reg.setdefault("prior_sessions", []).append(reg["session"])
+    reg["session"] = None
+    reg["session_log_start"] = file_size(reg.get("raw_log", ""))
+    reg["compaction_warned"] = False
+    rollover_msg = compaction.build_rollover_preamble(reg, message, workdir=work_dir(reg))
+    return True, rollover_msg, None
+
+
+def _finish_reply_compact_cleanup(reg, cleanup_session):
+    if cleanup_session and reg.get("state") in ("DONE", "NEED-INPUT"):
+        _load_sibling("task_compaction.py").gemini_cleanup_backups(cleanup_session)
+        reg["compaction_warned"] = False
+        save_reg(reg)
+
+
 def cmd_reply(args):
     depth = caller_depth()
     if depth >= 2:
@@ -2183,9 +2264,12 @@ def cmd_reply(args):
     message = args.message
     if CONTRACT_FOOTER not in message:
         message += ("" if message.endswith("\n") else "\n") + "\n" + CONTRACT_FOOTER
+
     if depth == 0:
+        start_turn, turn_message, cleanup_session = _prepare_reply_compaction(reg, message)
         reg["replies"] = reg.get("replies", 0) + 1
-        execute(reg, message, False, timeout, stall, cmd_stall)
+        execute(reg, turn_message, start_turn, timeout, stall, cmd_stall)
+        _finish_reply_compact_cleanup(reg, cleanup_session)
         return emit(reg)
 
     parent_id = reg["parent_id"]
@@ -2208,13 +2292,15 @@ def cmd_reply(args):
             task_tree.write_tree_atomic(task_tree.tree_path(state_dir(), parent_id), tree_data)
             return _write_quota_reg_and_emit(reg, blocked[reg["worker"]])
         timeout = _clamp_l2_timeout(task_tree, parent_id, timeout)
+        start_turn, turn_message, cleanup_session = _prepare_reply_compaction(reg, message)
         reg["replies"] = reg.get("replies", 0) + 1
-        _commit_l2_launch(task_tree, tree_data, parent_id, reg, message, detach, False,
+        _commit_l2_launch(task_tree, tree_data, parent_id, reg, turn_message, detach, start_turn,
                           timeout, stall, cmd_stall, False, args.stall)
     if detach:
         print("%s | RUNNING" % display_name(reg))
         return 0
-    execute(reg, message, False, timeout, stall, cmd_stall)
+    execute(reg, turn_message, start_turn, timeout, stall, cmd_stall)
+    _finish_reply_compact_cleanup(reg, cleanup_session)
     return emit(reg)
 
 

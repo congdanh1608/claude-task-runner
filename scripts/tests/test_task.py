@@ -2459,7 +2459,7 @@ class ChatAnywhereWorkerTests(RunnerCase):
         argv = self.argv(1)
         joined = " ".join(argv)
         self.assertNotIn(self.KEY, joined)
-        self.assertIn("model_auto_compact_token_limit=250000", argv)
+        self.assertIn("model_auto_compact_token_limit=217600", argv)
         self.assertIn("model_context_window=272000", argv)
         self.assertIn('model_provider="chatanywhere"', argv)
         self.assertIn('model_providers.chatanywhere.base_url="https://api.chatanywhere.org/v1"', argv)
@@ -3159,6 +3159,167 @@ class CoordinatorRoutingTests(RunnerCase):
         self.assertEqual(0, res_r.returncode, res_r.stdout + res_r.stderr)
         tree_data = json.loads((self.state / "l1-fg.tree").read_text())
         self.assertEqual(2, tree_data["turns_used"])
+
+    def test_codex_compaction_limits_and_chatanywhere(self):
+        mod = load_module()
+        for alias, expected in (("luna", 250000), ("sol", 250000), ("chatanywhere", 217600)):
+            _, model = mod.MODELS[alias]
+            argv_start = mod.build_argv("codex", model, str(self.work), None, "hi", True, alias=alias)
+            argv_reply = mod.build_argv("codex", model, str(self.work), "SID", "more", False, alias=alias)
+            self.assertIn(f"model_auto_compact_token_limit={expected}", argv_start, alias)
+            self.assertIn(f"model_auto_compact_token_limit={expected}", argv_reply, alias)
+
+    def test_opencode_compaction_config_and_unknown_model_warning(self):
+        mod = load_module()
+        r_paid = self.start("opencode", "oc-paid")
+        self.assertEqual(0, r_paid.returncode, r_paid.stdout + r_paid.stderr)
+        cfg_paid = json.loads((self.fake_dir / "opencode_config.1").read_text())
+        self.assertEqual({"compaction": {"auto": True, "buffer": 750000, "keep": {"tokens": 15000}}}, cfg_paid)
+
+        self.task("on", "deepseek-free")
+        r_free = self.task("start", "opencode", "oc-free", self.brief(), "--model", "deepseek-free",
+                           "--pinned", "--cwd", str(self.work))
+        self.assertEqual(0, r_free.returncode, r_free.stdout + r_free.stderr)
+        cfg_free = json.loads((self.fake_dir / "opencode_config.2").read_text())
+        self.assertEqual({"compaction": {"auto": True, "buffer": 40000, "keep": {"tokens": 15000}}}, cfg_free)
+
+        # Unknown custom model logs WARN to <id>.log.err and sets {"compaction": {"auto": True}}
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.state.mkdir(parents=True, exist_ok=True)
+        reg = {
+            "id": "oc-unk", "worker": "opencode", "model": "custom/other-model", "alias": "custom-other",
+            "row": "code", "effort": None, "cwd": str(self.work), "worktree": None,
+            "session": None, "state": "RUNNING", "replies": 0,
+            "raw_log": str(self.logs / "oc-unk.log"), "report": {},
+            "timeout": 60, "watch_paths": [], "cmd_stall": 60, "started": "t", "updated": "t",
+            "depth": 1, "parent_id": None, "parent_pid": None,
+            "brief_path": self.brief(), "session_log_start": 0, "prior_sessions": [], "compaction_warned": False,
+        }
+        with mock.patch.dict(os.environ, self.env):
+            mod.execute(reg, "hi", True, 60, 30, 60)
+        cfg_unk = json.loads((self.fake_dir / "opencode_config.3").read_text())
+        self.assertEqual({"compaction": {"auto": True}}, cfg_unk)
+        self.assertIn("WARN", (self.logs / "oc-unk.log.err").read_text())
+
+    def test_perch_settings_dir_shallow_copies_v1_without_mutating_home(self):
+        perch_home = Path(self.env["HOME"]) / ".perch"
+        perch_home.mkdir(parents=True, exist_ok=True)
+        user_settings = perch_home / "cli-settings.json"
+        original = {"version": 1, "autoCompactPercent": 90, "cliLocalTools": True, "roostChoice": "fast"}
+        original_raw = json.dumps(original, indent=2)
+        user_settings.write_text(original_raw)
+
+        res = self.task("start", "perch", "perch-comp", self.brief(),
+                        "--model", "perch-deepseek", "--pinned", "--cwd", str(self.work))
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        expected_dir = str(self.state.parent / "perch-settings")
+        self.assertEqual(expected_dir, (self.fake_dir / "perch_settings_dir.1").read_text())
+        materialized = json.loads((Path(expected_dir) / "cli-settings.json").read_text())
+        self.assertEqual({"version": 1, "autoCompactPercent": 80, "cliLocalTools": True, "roostChoice": "fast"},
+                         materialized)
+        self.assertEqual(original_raw, user_settings.read_text())
+
+    def test_relay_autocompact_flag_for_sonnet_opus_and_haiku(self):
+        mod = load_module()
+        self.assertEqual({"relay-haiku": 160000}, mod.RELAY_AUTOCOMPACT_TOKENS)
+        key_cmd = self.fake_dir / "relay-key"
+        key_cmd.write_text("#!/bin/sh\nprintf 'synthetic-key'\n")
+        key_cmd.chmod(0o755)
+        relay_fake = Path(self.env["HOME"]) / ".relay-fake"
+
+        for idx, (alias, expected) in enumerate(
+            (("relay-sonnet", "250000"), ("relay-opus", "250000"), ("relay-haiku", "160000")), 1
+        ):
+            res = self.task("start", "relay", f"rel-{alias}", self.brief(),
+                            "--model", alias, "--pinned", "--cwd", str(self.work),
+                            RELAY_BASE_URL="https://relay.invalid", TASK_RELAY_KEY_CMD=str(key_cmd))
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+            argv = (relay_fake / f"argv.{idx}").read_bytes().decode().split("\0")[:-1]
+            self.assertIn("--autocompact", argv)
+            self.assertEqual(expected, argv[argv.index("--autocompact") + 1])
+
+    def test_gemini_warning_native_compact_and_universal_rollover(self):
+        mod = load_module()
+        compaction = mod._load_sibling("task_compaction.py")
+        repo = self._init_git_repo("roll-repo")
+        brief_file = Path(self.tmp.name) / "roll-brief.md"
+        brief_file.write_text("Original roll brief content.\n")
+
+        # (a) GEMINI_NATIVE_COMPACT_CONFIRMED = False -> WARN + universal rollover
+        with mock.patch.object(compaction, "compaction_threshold", return_value=40):
+            r1 = self._run_mod(mod, ["start", "gemini", "g-roll", str(brief_file),
+                                     "--write", "--cwd", str(repo)],
+                               {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+        self.assertEqual(0, r1.returncode, r1.stdout + r1.stderr)
+        reg1 = self.reg("g-roll")
+        self.assertTrue(reg1["compaction_warned"])
+        err_text = (self.logs / "g-roll.log.err").read_text()
+        self.assertIn("WARN: gemini session g-roll exceeded 40 est. tokens without native compaction", err_text)
+
+        wt = Path(reg1["worktree"])
+        (wt / "dirty.txt").write_text("uncommitted work\n")
+
+        with mock.patch.object(compaction, "compaction_threshold", return_value=250000):
+            r2 = self._run_mod(mod, ["reply", "g-roll", "continue step 2"],
+                               {"FAKE_ANSWER": "short turn 2"})
+        self.assertEqual(0, r2.returncode, r2.stdout + r2.stderr)
+        reg2 = self.reg("g-roll")
+        self.assertEqual(["SESSION-gemini-1"], reg2["prior_sessions"])
+        self.assertGreater(reg2["session_log_start"], 0)
+        self.assertFalse(reg2["compaction_warned"])
+        argv2 = self.argv(2)
+        self.assertEqual("-p", argv2[0])
+        self.assertNotIn("--conversation", argv2)
+        self.assertEqual(wt.resolve(), Path((self.fake_dir / "cwd.2").read_text().strip()).resolve())
+        roll_prompt = argv2[1]
+        self.assertLessEqual(len(roll_prompt.encode("utf-8")), 8000)
+        self.assertIn("Original roll brief content.", roll_prompt)
+        self.assertIn("STATE: DONE", roll_prompt)
+        self.assertIn("dirty.txt", roll_prompt)
+        self.assertIn("continue step 2", roll_prompt)
+
+        # Turn 3 should resume normally without re-triggering rollover
+        r3 = self._run_mod(mod, ["reply", "g-roll", "turn 3 normal"])
+        self.assertEqual(0, r3.returncode, r3.stdout + r3.stderr)
+        argv3 = self.argv(3)
+        self.assertEqual("--conversation", argv3[0])
+        self.assertEqual(["SESSION-gemini-1"], self.reg("g-roll")["prior_sessions"])
+
+        # Missing brief_path emits "original brief unavailable"
+        brief_missing = Path(self.tmp.name) / "vanishing-brief.md"
+        brief_missing.write_text("Will vanish.\n")
+        with mock.patch.object(compaction, "compaction_threshold", return_value=40):
+            rm1 = self._run_mod(mod, ["start", "gemini", "g-nobrief", str(brief_missing), "--cwd", str(repo)],
+                                {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+        self.assertEqual(0, rm1.returncode, rm1.stdout + rm1.stderr)
+        brief_missing.unlink()
+        rm2 = self._run_mod(mod, ["reply", "g-nobrief", "proceed anyway"], {"FAKE_ANSWER": "ok"})
+        self.assertEqual(0, rm2.returncode, rm2.stdout + rm2.stderr)
+        self.assertIn("original brief unavailable", self.argv(5)[1])
+
+        # (b) GEMINI_NATIVE_COMPACT_CONFIRMED = True -> pre-reply compact + delete-backups, and fallback on failure
+        with mock.patch.object(compaction, "GEMINI_NATIVE_COMPACT_CONFIRMED", True), \
+                mock.patch.object(compaction, "compaction_threshold", return_value=40):
+            rn1 = self._run_mod(mod, ["start", "gemini", "g-nat", str(brief_file), "--cwd", str(repo)],
+                                {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+            self.assertEqual(0, rn1.returncode, rn1.stdout + rn1.stderr)
+            rn2 = self._run_mod(mod, ["reply", "g-nat", "after compact"], {"FAKE_ANSWER": "compact ok"})
+            self.assertEqual(0, rn2.returncode, rn2.stdout + rn2.stderr)
+            c1 = (self.fake_dir / "compact.1").read_bytes().decode().split("\0")[:-1]
+            c2 = (self.fake_dir / "compact.2").read_bytes().decode().split("\0")[:-1]
+            self.assertEqual(["conversations", "compact", "--yes", "SESSION-gemini-1"], c1)
+            self.assertEqual(["conversations", "compact", "--delete-backups", "SESSION-gemini-1"], c2)
+            self.assertEqual([], self.reg("g-nat")["prior_sessions"])
+
+            # Non-zero compact --yes falls back to rollover and logs WARN
+            rn_fail1 = self._run_mod(mod, ["start", "gemini", "g-nat-fail", str(brief_file), "--cwd", str(repo)],
+                                     {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+            self.assertEqual(0, rn_fail1.returncode, rn_fail1.stdout + rn_fail1.stderr)
+            rn_fail2 = self._run_mod(mod, ["reply", "g-nat-fail", "fallback please"],
+                                     {"FAKE_AGY_COMPACT_FAIL": "1", "FAKE_ANSWER": "rolled over"})
+            self.assertEqual(0, rn_fail2.returncode, rn_fail2.stdout + rn_fail2.stderr)
+            self.assertEqual(["SESSION-gemini-1"], self.reg("g-nat-fail")["prior_sessions"])
+            self.assertIn("WARN:", (self.logs / "g-nat-fail.log.err").read_text())
 
 
 class CoordinatorLifecycleTests(StartTests):
