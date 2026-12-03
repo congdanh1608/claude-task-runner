@@ -874,10 +874,12 @@ class WorkerSwitchTests(RunnerCase):
 
 class StartTests(RunnerCase):
     @contextlib.contextmanager
-    def _fake_clock(self, task, step=0.5, real_wait_cap=0.02):
+    def _fake_clock(self, task, step=0.5, real_wait_cap=0.02, ready=None, ready_timeout=5.0):
         clock = [0.0]
+        real_monotonic = time.monotonic
         base_time = time.time()
         real_popen = task.subprocess.Popen
+        is_ready = ready is None
 
         def fake_popen(cmd, *args, **kwargs):
             proc = real_popen(cmd, *args, **kwargs)
@@ -885,7 +887,20 @@ class StartTests(RunnerCase):
                 orig_wait = proc.wait
 
                 def fast_wait(timeout=None):
+                    nonlocal is_ready
                     if timeout is not None:
+                        if not is_ready:
+                            deadline = real_monotonic() + ready_timeout
+                            while not ready():
+                                if proc.poll() is not None:
+                                    return proc.returncode
+                                if real_monotonic() >= deadline:
+                                    raise AssertionError("child did not become ready within %.1fs" % ready_timeout)
+                                try:
+                                    return orig_wait(timeout=0.02)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                            is_ready = True
                         try:
                             return orig_wait(timeout=min(timeout, real_wait_cap))
                         except subprocess.TimeoutExpired:
@@ -992,7 +1007,7 @@ class StartTests(RunnerCase):
 
     def test_silent_run_records_null_first_output(self):
         task = load_module()
-        with self._fake_clock(task, step=0.5):
+        with self._fake_clock(task, step=0.5, ready=lambda: (self.fake_dir / "child.pid").exists()):
             self._run_in_process(
                 task, ["start", "codex", "silent-output", self.brief(), "--cwd", str(self.work), "--stall", "1"],
                 extra_env={"FAKE_MODE": "silent", "TASK_CPU_POLL": "100"})
@@ -1008,7 +1023,7 @@ class StartTests(RunnerCase):
 
     def test_stall_kills_process_group(self):
         task = load_module()
-        with self._fake_clock(task, step=0.5):
+        with self._fake_clock(task, step=0.5, ready=lambda: (self.fake_dir / "child.pid").exists()):
             t0 = time.time()
             res = self._run_in_process(
                 task, ["start", "codex", "t5", self.brief(), "--cwd", str(self.work), "--stall", "1"],
@@ -1035,7 +1050,7 @@ class StartTests(RunnerCase):
         task = load_module()
         script = (
             "#!/bin/bash\n"
-            "python3 -c 'import time; end=time.time()+1.2\nwhile time.time()<end: pass' &\n"
+            "python3 -c 'import time; end=time.time()+2.2\nwhile time.time()<end: pass' &\n"
             "wait\n"
             "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
             "'STATE: DONE\nANSWER: busy work complete\nEVIDENCE: fake:1\nMISSING:'\n"
@@ -1043,7 +1058,7 @@ class StartTests(RunnerCase):
         result = self._run_in_process(
             task, ["start", "codex", "busy", self.brief(), "--cwd", str(self.work), "--stall", "1"],
             extra_env={"TASK_CPU_POLL": "0.1", "TASK_SNAPSHOT_POLL": "0.1"},
-            stall_override=0.25, fake_codex_script=script)
+            stall_override=0.6, fake_codex_script=script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.reg("busy")["state"], "DONE")
 
@@ -1052,14 +1067,14 @@ class StartTests(RunnerCase):
         script = (
             "#!/bin/bash\n"
             "python3 -c 'import subprocess,sys; p=subprocess.Popen([sys.executable,\"-c\","
-            "\"import time; end=time.time()+1.2\\nwhile time.time()<end: pass\"],start_new_session=True); p.wait()'\n"
+            "\"import time; end=time.time()+2.2\\nwhile time.time()<end: pass\"],start_new_session=True); p.wait()'\n"
             "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
             "'STATE: DONE\nANSWER: detached CPU work complete\nEVIDENCE: fake:1\nMISSING:'\n"
         )
         result = self._run_in_process(
             task, ["start", "codex", "detached-busy", self.brief(), "--cwd", str(self.work), "--stall", "1"],
             extra_env={"TASK_CPU_POLL": "0.1", "TASK_SNAPSHOT_POLL": "0.1"},
-            stall_override=0.25, fake_codex_script=script)
+            stall_override=0.6, fake_codex_script=script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.reg("detached-busy")["state"], "DONE")
 
@@ -1070,7 +1085,9 @@ class StartTests(RunnerCase):
 
     def test_kill_reaches_detached_idle_descendant(self):
         task = load_module()
-        with self._fake_clock(task, step=0.25):
+        pid_file = self.fake_dir / "child.pid"
+        with self._fake_clock(task, step=0.25,
+                              ready=lambda: pid_file.exists() and bool(pid_file.read_text().strip())):
             result = self._run_in_process(
                 task, ["start", "codex", "detached-idle", self.brief(), "--cwd", str(self.work), "--stall", "1"],
                 extra_env={"FAKE_MODE": "detached_idle", "TASK_CPU_POLL": "100"})
@@ -1094,21 +1111,21 @@ class StartTests(RunnerCase):
         script = (
             "#!/bin/bash\n"
             "python3 -c 'import os,time\np=os.path.join(os.getcwd(),\"work-output.txt\")\n"
-            "end=time.time()+1.2\nwhile time.time()<end:\n open(p,\"a\").write(\"working\\\\n\")\n time.sleep(.05)'\n"
+            "end=time.time()+2.2\nwhile time.time()<end:\n open(p,\"a\").write(\"working\\\\n\")\n time.sleep(.05)'\n"
             "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
             "'STATE: DONE\nANSWER: file work complete\nEVIDENCE: fake:1\nMISSING:'\n"
         )
         result = self._run_in_process(
             task, ["start", "codex", "writing", self.brief(), "--cwd", str(self.work), "--stall", "1"],
             extra_env={"TASK_CPU_POLL": "100", "TASK_SNAPSHOT_POLL": "0.05"},
-            stall_override=0.25, fake_codex_script=script)
+            stall_override=0.6, fake_codex_script=script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.work / "work-output.txt").exists())
 
     def test_stall_report_contains_partial_and_produced_files(self):
         task = load_module()
         (self.work / "untouched-fixture.txt").write_text("baseline")
-        with self._fake_clock(task, step=0.5):
+        with self._fake_clock(task, step=0.5, ready=lambda: (self.fake_dir / "child.pid").exists()):
             result = self._run_in_process(
                 task, ["start", "codex", "salvage", self.brief(), "--cwd", str(self.work), "--stall", "1"],
                 extra_env={"FAKE_MODE": "silent_salvage", "TASK_CPU_POLL": "100"})
@@ -1126,12 +1143,16 @@ class StartTests(RunnerCase):
 
     def test_tool_event_json_is_never_used_as_partial_salvage(self):
         task = load_module()
-        with self._fake_clock(task, step=0.5):
+        with self._fake_clock(
+                task, step=0.5,
+                ready=lambda: any("PRIVATE_COMMAND_OUTPUT_SENTINEL" in p.read_text()
+                                  for p in self.logs.glob("*.log"))):
             result = self._run_in_process(
                 task, ["start", "codex", "tool-output", self.brief(), "--cwd", str(self.work), "--stall", "1"],
                 extra_env={"FAKE_MODE": "tool_silent", "TASK_CPU_POLL": "100"})
         self.assertEqual(result.returncode, 1)
         reg = self.reg("tool-output")
+        self.assertIn("PRIVATE_COMMAND_OUTPUT_SENTINEL", Path(reg["raw_log"]).read_text())
         self.assertEqual(reg["report"]["partial"], "(none)")
         report_text = Path(reg["report"]["salvage_file"]).read_text()
         self.assertNotIn("PRIVATE_COMMAND_OUTPUT_SENTINEL", report_text)
@@ -1161,16 +1182,23 @@ class StartTests(RunnerCase):
 
     def test_slow_snapshot_does_not_delay_hard_timeout(self):
         task = load_module()
+        snapshot_started = threading.Event()
+
+        def slow_snapshot(*args, **kwargs):
+            snapshot_started.set()
+            time.sleep(1.0)
+            return {}
+
         started = time.time()
         env = dict(self.env, FAKE_MODE="silent", TASK_CPU_POLL="100")
         with mock.patch.dict(os.environ, env), \
-                mock.patch.object(task, "SNAPSHOT_POLL_SECONDS", 0.02), \
-                mock.patch.object(task, "_worktree_snapshot",
-                                  side_effect=lambda *args, **kwargs: (time.sleep(0.25) or {})):
+                mock.patch.object(task, "SNAPSHOT_POLL_SECONDS", 0.05), \
+                mock.patch.object(task, "_worktree_snapshot", side_effect=slow_snapshot):
             kind, _ = task.run_worker([str(FAKE / "codex")], str(self.work), str(self.logs / "slow.log"),
-                                      str(self.logs / "slow.err"), 0.08, 100, {})
+                                      str(self.logs / "slow.err"), 0.45, 100, {})
         self.assertEqual(kind, "timeout")
-        self.assertLess(time.time() - started, 0.25)
+        self.assertTrue(snapshot_started.is_set())
+        self.assertLess(time.time() - started, 0.85)
 
     def _run_preloaded_worker(self, stdout=b"", stderr=b"", poll_side_effect=None, write_on_poll=False):
         task = load_module()
@@ -1290,17 +1318,17 @@ class StartTests(RunnerCase):
         calls = []
         env = dict(self.env, FAKE_MODE="silent", TASK_CPU_POLL="100")
         with mock.patch.dict(os.environ, env), \
-                mock.patch.object(task, "SNAPSHOT_POLL_SECONDS", 0.1), \
+                mock.patch.object(task, "SNAPSHOT_POLL_SECONDS", 0.4), \
                 mock.patch.object(task, "_worktree_snapshot",
                                   side_effect=lambda *args, **kwargs: calls.append(1) or {}):
             kind, _ = task.run_worker([str(FAKE / "codex")], str(self.work), str(self.logs / "throttle.log"),
-                                      str(self.logs / "throttle.err"), 0.14, 100, {})
+                                      str(self.logs / "throttle.err"), 0.75, 100, {})
         self.assertEqual(kind, "timeout")
         self.assertEqual(len(calls), 1)
 
     def test_total_timeout(self):
         task = load_module()
-        with self._fake_clock(task, step=0.5):
+        with self._fake_clock(task, step=0.5, ready=lambda: (self.fake_dir / "child.pid").exists()):
             res = self._run_in_process(
                 task, ["start", "codex", "t5b", self.brief(), "--cwd", str(self.work), "--timeout", "2",
                        "--stall", "100"],
@@ -1310,7 +1338,9 @@ class StartTests(RunnerCase):
 
     def test_command_in_progress_uses_cmd_stall_cap_and_still_warns(self):
         task = load_module()
-        with self._fake_clock(task, step=0.5):
+        with self._fake_clock(
+                task, step=0.5,
+                ready=lambda: any("item.started" in p.read_text() for p in self.logs.glob("*.log"))):
             started = time.time()
             result = self._run_in_process(
                 task, ["start", "codex", "command-cap", self.brief(), "--cwd", str(self.work), "--stall", "1",
@@ -1318,21 +1348,26 @@ class StartTests(RunnerCase):
                 extra_env={"FAKE_MODE": "command_hang", "TASK_CPU_POLL": "100"})
             elapsed = time.time() - started
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("killed: stall", self.reg("command-cap")["report"]["answer"])
+        reg = self.reg("command-cap")
+        self.assertIn("item.started", Path(reg["raw_log"]).read_text())
+        self.assertIn("killed: stall", reg["report"]["answer"])
         self.assertGreaterEqual(elapsed, 1.8)
         self.assertLess(elapsed, 2.8)
-        self.assertIn("STALL-WARN 1s no activity",
-                      Path(self.reg("command-cap")["raw_log"] + ".err").read_text())
+        self.assertIn("STALL-WARN 1s no activity", Path(reg["raw_log"] + ".err").read_text())
 
     def test_command_in_progress_still_obeys_hard_timeout(self):
         task = load_module()
-        with self._fake_clock(task, step=0.5):
+        with self._fake_clock(
+                task, step=0.5,
+                ready=lambda: any("item.started" in p.read_text() for p in self.logs.glob("*.log"))):
             result = self._run_in_process(
                 task, ["start", "codex", "command-timeout", self.brief(), "--cwd", str(self.work), "--timeout", "1",
                        "--stall", "1", "--cmd-stall", "100"],
                 extra_env={"FAKE_MODE": "command_hang", "TASK_CPU_POLL": "100"})
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.reg("command-timeout")["kill_reason"], "timeout")
+        reg = self.reg("command-timeout")
+        self.assertIn("item.started", Path(reg["raw_log"]).read_text())
+        self.assertEqual(reg["kill_reason"], "timeout")
 
     def test_model_stall_defaults(self):
         task = load_module()
@@ -1364,7 +1399,7 @@ class StartTests(RunnerCase):
             "#!/bin/bash\n"
             "printf '%s\\n' '{\"type\":\"item.started\",\"item\":{\"id\":\"watch-1\",\"type\":\"command_execution\"}}'\n"
             "python3 -c 'import os,time\np=os.environ[\"WATCH_TARGET\"]\n"
-            "end=time.time()+0.8\nwhile time.time()<end:\n open(p,\"a\").write(\"progress\\\\n\")\n time.sleep(.05)'\n"
+            "end=time.time()+1.3\nwhile time.time()<end:\n open(p,\"a\").write(\"progress\\\\n\")\n time.sleep(.05)'\n"
             "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"watch-1\",\"type\":\"command_execution\"}}'\n"
             "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
             "'STATE: DONE\nANSWER: watched work complete\nEVIDENCE: fake:1\nMISSING:'\n"
@@ -1372,7 +1407,7 @@ class StartTests(RunnerCase):
         reply = self._run_in_process(
             task, ["reply", "watch-reply", "continue", "--stall", "1", "--cmd-stall", "2"],
             extra_env={"WATCH_TARGET": str(watched), "TASK_CPU_POLL": "100"},
-            stall_override=0.2, cmd_stall_override=0.4, fake_codex_script=script)
+            stall_override=0.4, cmd_stall_override=0.9, fake_codex_script=script)
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
         reg = self.reg("watch-reply")
         self.assertEqual(reg["runs"][-1]["timeout"], 10)
