@@ -17,6 +17,7 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import importlib.util
 import io
 import json
 import os
@@ -115,6 +116,12 @@ SESSION_KEYS = {
 STATES = ("RUNNING", "DONE", "NEED-INPUT", "FAIL", "QUOTA")
 EXIT_CODES = {"DONE": 0, "NEED-INPUT": 3, "FAIL": 1, "QUOTA": 4, "RUNNING": 5}
 MAX_REPLIES = 2
+MAX_CONCURRENT_L2 = 4
+MAX_TREE_TURNS = 12
+TREE_QUOTA_FLOOR_PCT = 20
+TREE_QUOTA_BUDGET_PCT = 15
+WAIT_POLL_SECONDS = 0.5
+WAIT_HEARTBEAT_SECONDS = 60.0
 STATUS_BODY_LINES = 10
 DEFAULT_LOCK_WAIT = 600
 TEST_ALIASES = ("luna", "sol", "chatanywhere", "flash", "hydrogen", "hydrogen-low", "hydrogen-high", "carbon", "carbon-high",
@@ -411,6 +418,8 @@ def save_reg(reg):
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as handle:
         json.dump(reg, handle, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, path)
 
 
@@ -1024,9 +1033,13 @@ def _process_table():
     return rows
 
 
-def _descendants(root_pid, rows):
+def _descendants(root_pid, rows, exclude_pids=(), exclude_pgids=()):
     by_parent = {}
-    for pid, ppid, _, cpu in rows:
+    excluded = set(exclude_pids)
+    excluded_pgids = set(exclude_pgids)
+    for pid, ppid, pgid, cpu in rows:
+        if pid != root_pid and (pid in excluded or pgid in excluded_pgids):
+            continue
         by_parent.setdefault(ppid, []).append((pid, cpu))
     found = {root_pid: 0.0}
     pending = [root_pid]
@@ -1039,10 +1052,14 @@ def _descendants(root_pid, rows):
     return found
 
 
-def _worker_processes(root_pid, rows, tracked=()):
+def _worker_processes(root_pid, rows, tracked=(), exclude_pids=(), exclude_pgids=()):
     """Track the descendant tree plus every process still in the CLI group."""
-    found = _descendants(root_pid, rows)
+    excluded = set(exclude_pids)
+    excluded_pgids = set(exclude_pgids)
+    found = _descendants(root_pid, rows, excluded, excluded_pgids)
     for pid, _, pgid, cpu in rows:
+        if pid != root_pid and (pid in excluded or pgid in excluded_pgids):
+            continue
         if pgid == root_pid or pid in tracked:
             found[pid] = cpu
     return found
@@ -1052,22 +1069,104 @@ def _cpu_increased(previous, current):
     return any(seconds > previous.get(pid, 0.0) for pid, seconds in current.items())
 
 
-def _kill_worker(root_pid, tracked=()):
+def _kill_root_group(root_pid, rows, excluded=(), exclude_pgids=()):
+    """Kill root_pid's process group, skipping excluded child PIDs/PGIDs if any share root_pid's group."""
+    excluded_set = set(excluded)
+    pgid_set = set(exclude_pgids)
+    if not excluded_set or not any(pid in excluded_set and pgid == root_pid for pid, _, pgid, _ in rows):
+        kill_group(root_pid)
+        return
+    for pid, _, pgid, _ in rows:
+        if pgid == root_pid and pid != root_pid and pid not in excluded_set and pgid not in pgid_set:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _kill_worker(root_pid, tracked=(), exclude_pids=()):
     """Kill descendants before their parents, including detached descendants."""
+    excluded = set(exclude_pids)
     for _ in range(3):
         rows = _process_table()
-        children = _worker_processes(root_pid, rows, tracked)
+        exclude_pgids = {pgid for pid, _, pgid, _ in rows if pid in excluded and pgid != root_pid}
+        children = _worker_processes(root_pid, rows, tracked, excluded, exclude_pgids)
         for pid in reversed(list(children)):
             if pid != root_pid:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-        kill_group(root_pid)
+        _kill_root_group(root_pid, rows, excluded, exclude_pgids)
         try:
             os.kill(root_pid, signal.SIGKILL)
         except OSError:
             pass
+
+
+def _kill_stray_group(root_pid, exclude_pids=()):
+    """Kill stray processes in root_pid's group without touching excluded child tasks."""
+    if not exclude_pids:
+        kill_group(root_pid)
+        return
+    excluded = set(exclude_pids)
+    rows = _process_table()
+    exclude_pgids = {pgid for pid, _, pgid, _ in rows if pid in excluded and pgid != root_pid}
+    _kill_root_group(root_pid, rows, excluded, exclude_pgids)
+
+
+def _signal_and_wait_grace(regs, grace_seconds=2.0):
+    """Send SIGTERM to running tasks and poll up to grace_seconds until they finish or exit."""
+    for reg in regs:
+        pid = reg.get("pid")
+        if isinstance(pid, int) and pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    poll = 0.02
+    max_iters = max(1, int(grace_seconds / poll))
+    deadline = time.monotonic() + grace_seconds
+    iters = 0
+    while iters < max_iters and time.monotonic() < deadline:
+        still_alive = False
+        for reg in regs:
+            try:
+                fresh = load_reg(reg["id"])
+            except UsageError:
+                continue
+            pid = fresh.get("pid")
+            if fresh.get("state") == "RUNNING" and isinstance(pid, int) and pid_alive(pid):
+                still_alive = True
+                break
+        if not still_alive:
+            break
+        iters += 1
+        time.sleep(poll)
+
+
+def _kill_children(l1_id, grace_seconds=2.0):
+    """Gracefully SIGTERM running L2 children, wait up to grace_seconds, then force-kill any still RUNNING."""
+    task_tree = _load_sibling("task_tree.py")
+    children = [c for c in task_tree.children_of(state_dir(), l1_id) if c.get("state") == "RUNNING"]
+    if not children:
+        return
+    _signal_and_wait_grace(children, grace_seconds=grace_seconds)
+    for child in children:
+        try:
+            fresh = load_reg(child["id"])
+        except UsageError:
+            continue
+        if fresh.get("state") != "RUNNING":
+            continue
+        wpid = fresh.get("worker_pid")
+        pid = fresh.get("pid")
+        if isinstance(wpid, int):
+            _kill_worker(wpid)
+        if isinstance(pid, int):
+            _kill_worker(pid)
+        finish(fresh, "FAIL", {"state": "FAIL",
+                               "answer": "killed: parent task %s terminated" % l1_id})
 
 
 _SNAPSHOT_SKIP = frozenset({
@@ -1179,7 +1278,7 @@ def _salvage_files(root, baseline):
 
 def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_UNSET,
                cmd_stall=1800, out_offset=0, err_offset=0, watch_paths=(), worker=None, child_env=None,
-               on_first_output=None, on_spawn=None):
+               on_first_output=None, on_spawn=None, l1_id=None, parent_id=None, parent_pid=None):
     """Run argv in its own process group; return exit, timeout, stall or spawn."""
     if worker == "relay":
         env = {}
@@ -1271,6 +1370,18 @@ def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_
                 if on_first_output:
                     on_first_output(time.monotonic())
 
+        def _excluded_child_pids():
+            if not l1_id or not os.path.exists(os.path.join(state_dir(), l1_id + ".tree")):
+                return ()
+            task_tree = _load_sibling("task_tree.py")
+            pids = []
+            for child in task_tree.children_of(state_dir(), l1_id):
+                for key in ("pid", "worker_pid"):
+                    val = child.get(key)
+                    if isinstance(val, int):
+                        pids.append(val)
+            return pids
+
         sample_first_output()
         try:
             while proc.poll() is None:
@@ -1289,7 +1400,7 @@ def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_
                     last_size = size
                     live = True
                 if current - started >= timeout:
-                    _kill_worker(proc.pid, tracked_pids)
+                    _kill_worker(proc.pid, tracked_pids, exclude_pids=_excluded_child_pids())
                     proc.wait()
                     finish_relay_capture()
                     sample_first_output()
@@ -1297,7 +1408,7 @@ def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_
                 tracker.poll()
                 current = time.monotonic()
                 if current - started >= timeout:
-                    _kill_worker(proc.pid, tracked_pids)
+                    _kill_worker(proc.pid, tracked_pids, exclude_pids=_excluded_child_pids())
                     proc.wait()
                     finish_relay_capture()
                     sample_first_output()
@@ -1308,6 +1419,24 @@ def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_
                 command_was_active = command_active
                 signal_live = False
                 if current - last_cpu_poll >= float(os.environ.get("TASK_CPU_POLL", "5")):
+                    if parent_id and parent_pid:
+                        try:
+                            parent_reg = load_reg(parent_id)
+                        except UsageError:
+                            parent_reg = None
+                        if parent_reg is None:
+                            parent_dead = not pid_alive(parent_pid)
+                        else:
+                            parent_dead = (
+                                parent_reg.get("state") != "RUNNING"
+                                or (not pid_alive(parent_pid) and parent_reg.get("pid") == parent_pid)
+                            )
+                        if parent_dead:
+                            _kill_worker(proc.pid, tracked_pids)
+                            proc.wait()
+                            finish_relay_capture()
+                            sample_first_output()
+                            return "parent_died", "parent task %s died" % parent_id
                     cpu = _worker_processes(proc.pid, _process_table(), tracked_pids)
                     tracked_pids.update(cpu)
                     if _cpu_increased(last_cpu, cpu):
@@ -1324,6 +1453,10 @@ def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_
                         live = True
                         signal_live = True
                     watch_sizes[path] = size
+                if l1_id and os.path.exists(os.path.join(state_dir(), l1_id + ".tree")):
+                    if _load_sibling("task_tree.py").has_running_children(state_dir(), l1_id, refresh_fn=refresh):
+                        live = True
+                        signal_live = True
                 if live:
                     last_live = current
                 if signal_live:
@@ -1337,25 +1470,25 @@ def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_
                     last_size = file_size(out_path) + file_size(err_path)
                     warned = True
                 if command_active and current - last_command_signal >= cmd_stall:
-                    _kill_worker(proc.pid, tracked_pids)
+                    _kill_worker(proc.pid, tracked_pids, exclude_pids=_excluded_child_pids())
                     proc.wait()
                     finish_relay_capture()
                     sample_first_output()
                     return "stall", "%ds command in progress without CPU/file/watch activity" % int(
                         current - last_command_signal)
                 if not command_active and idle >= 3 * stall:
-                    _kill_worker(proc.pid, tracked_pids)
+                    _kill_worker(proc.pid, tracked_pids, exclude_pids=_excluded_child_pids())
                     proc.wait()
                     finish_relay_capture()
                     sample_first_output()
                     return "stall", "%ds no activity" % int(idle)
         except BaseException:
-            _kill_worker(proc.pid, tracked_pids)
+            _kill_worker(proc.pid, tracked_pids, exclude_pids=_excluded_child_pids())
             proc.wait()
             finish_relay_capture()
             sample_first_output()
             raise
-        kill_group(proc.pid)  # stray children of a finished worker
+        _kill_stray_group(proc.pid, _excluded_child_pids())  # stray children of a finished worker
         finish_relay_capture()
         sample_first_output()
         return "exit", proc.returncode
@@ -1464,12 +1597,17 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
             reg["worker_pid"] = pid
             save_reg(reg)
 
+        depth = reg.get("depth", 1)
+        l1_id = reg["id"] if depth == 1 else None
+        parent_id = reg.get("parent_id") if depth == 2 else None
+        parent_pid = reg.get("parent_pid") if depth == 2 else None
         try:
             kind, detail = run_worker(argv, work_dir(reg), out_path, err_path, timeout, stall, baseline,
                                       cmd_stall, out_off, err_off, reg.get("watch_paths", []), worker, child_env,
                                       on_first_output=lambda seen: record_first_output(reg, run,
                                                                                       seen - run_started),
-                                      on_spawn=_record_spawn)
+                                      on_spawn=_record_spawn,
+                                      l1_id=l1_id, parent_id=parent_id, parent_pid=parent_pid)
         except Interrupted as error:
             return finish(reg, "FAIL", {"state": "FAIL", "answer": "interrupted (%s); worker killed" % error})
         raw = read_from(out_path, out_off)
@@ -1492,6 +1630,8 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
                 reg["session"] = find_session(events, worker)
         if kind == "spawn":
             return finish(reg, "FAIL", {"state": "FAIL", "answer": "cannot run worker CLI: " + detail})
+        if kind == "parent_died":
+            return finish(reg, "FAIL", {"state": "FAIL", "answer": "killed: " + detail})
         if kind in ("timeout", "stall"):
             reason = kind
             reg["kill_reason"] = reason
@@ -1568,6 +1708,8 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
     finally:
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
+        if reg.get("depth", 1) == 1:
+            _kill_children(reg["id"])
         if lock is not None:
             try:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -1698,10 +1840,109 @@ def resolve_watch_paths(paths, base, existing=()):
     return result
 
 
+_SIBLING_MODULES = {}
+
+
+def _load_sibling(filename):
+    """Lazily load a sibling Python module located alongside scripts/task.py."""
+    real_dir = os.path.dirname(os.path.realpath(__file__))
+    key = (real_dir, filename)
+    cached = _SIBLING_MODULES.get(key)
+    if cached is not None:
+        return cached
+    path = os.path.join(real_dir, filename)
+    mod_name = "_task_sibling_" + filename[:-3].replace("-", "_")
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise UsageError("missing helper module: " + path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _SIBLING_MODULES[key] = module
+    return module
+
+
+def _quota_reader(provider):
+    quota = _load_sibling("quota.py")
+    return quota.read_cached_pool_windows(provider, cache_dir=workers_state_dir())
+
+
+def _rollback_worktree(cwd, worktree, task_id):
+    if not worktree:
+        return
+    main_repo = resolve_repo_root(cwd)
+    if not main_repo:
+        return
+    subprocess.run(["git", "-C", main_repo, "worktree", "remove", "--force", worktree],
+                   capture_output=True, text=True)
+    subprocess.run(["git", "-C", main_repo, "branch", "-D", "task/" + task_id],
+                   capture_output=True, text=True)
+
+
+def _write_prompt_file(task_id, text):
+    os.makedirs(log_dir(), exist_ok=True)
+    path = os.path.join(log_dir(), task_id + ".prompt")
+    fd, tmp_path = tempfile.mkstemp(prefix=".prompt.", dir=log_dir())
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _write_quota_reg_and_emit(reg, answer):
+    reg["state"] = "QUOTA"
+    reg["report"] = {"state": "QUOTA", "answer": answer}
+    save_reg(reg)
+    return emit(reg)
+
+
+def _clamp_l2_timeout(task_tree, parent_id, timeout):
+    try:
+        l1_reg = load_reg(parent_id)
+    except UsageError:
+        l1_reg = {}
+    return task_tree.clamp_child_timeout(timeout, task_tree.compute_l1_deadline(l1_reg))
+
+
+def _commit_l2_launch(task_tree, tree_data, parent_id, reg, prompt, detach, start,
+                      timeout, stall, cmd_stall, pinned, raw_stall):
+    """Write L2 RUNNING state (spawning --_run if detached) and increment turns_used under lock."""
+    if detach:
+        _write_prompt_file(reg["id"], prompt)
+        reg["_detached"] = {
+            "start": start, "timeout": timeout, "stall": stall, "cmd_stall": cmd_stall,
+            "pinned": bool(pinned), "raw_stall": raw_stall,
+        }
+        child_env = dict(os.environ, TASK_PARENT_ID=parent_id)
+        child_proc = subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "--_run", reg["id"]],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=child_env, start_new_session=True,
+        )
+        reg["pid"] = child_proc.pid
+    else:
+        reg["pid"] = os.getpid()
+    reg["state"] = "RUNNING"
+    save_reg(reg)
+    tree_data["turns_used"] = int(tree_data.get("turns_used", 0)) + 1
+    task_tree.write_tree_atomic(task_tree.tree_path(state_dir(), parent_id), tree_data)
+
+
 def cmd_start(args):
     depth = caller_depth()
     if depth >= 2:
         raise UsageError("max task depth (2) reached: L2 workers cannot start child tasks")
+    detach = bool(getattr(args, "detach", False))
+    if detach and depth != 1:
+        raise UsageError("--detach is only supported at TASK_DEPTH=1")
     if len(args.positionals) == 3:
         worker, task_id, brief_path = args.positionals
         if worker not in DEFAULT_MODELS:
@@ -1824,6 +2065,66 @@ def cmd_start(args):
     if reg["effort"] is None and worker == "codex":
         reg["effort"] = ROW_EFFORT.get(row)
     stall = args.stall if args.stall is not None else default_stall(chosen)
+    if depth == 0:
+        if row == "coordinate":
+            _load_sibling("task_tree.py").init_tree(state_dir(), task_id, quota_reader=_quota_reader)
+        execute(reg, prompt, True, timeout, stall, args.cmd_stall)
+        if twin_hop(reg, args.pinned, prompt, args):
+            print("FALLBACK: %s %s -> %s" % (reg["fallback"]["from"], reg["fallback"]["reason"],
+                                             reg["alias"]))
+        return emit(reg)
+
+    task_tree = _load_sibling("task_tree.py")
+    with task_tree.tree_lock(state_dir(), parent_id):
+        if os.path.exists(reg_path(task_id)):
+            _rollback_worktree(cwd, worktree, task_id)
+            raise UsageError("task id already exists: %s (pick a new id)" % task_id)
+        tree_data = task_tree.read_tree(state_dir(), parent_id)
+        if tree_data is None:
+            tree_data = task_tree.init_tree(state_dir(), parent_id, quota_reader=_quota_reader)
+        children = task_tree.children_of(state_dir(), parent_id, refresh_fn=refresh)
+        reason_kind, reason_msg = task_tree.check_concurrency_and_turns(
+            tree_data, children, MAX_CONCURRENT_L2, MAX_TREE_TURNS)
+        if reason_kind == "concurrency":
+            _rollback_worktree(cwd, worktree, task_id)
+            raise UsageError("L1 concurrency cap (%d) reached for %s; wait for running L2 tasks first"
+                             % (MAX_CONCURRENT_L2, parent_id))
+        if reason_kind == "turns":
+            _rollback_worktree(cwd, worktree, task_id)
+            return _write_quota_reg_and_emit(reg, reason_msg)
+        blocked = task_tree.blocked_tree_providers(
+            tree_data, _quota_reader, TREE_QUOTA_FLOOR_PCT, TREE_QUOTA_BUDGET_PCT)
+        if blocked:
+            if args.pinned:
+                if worker in blocked:
+                    _rollback_worktree(cwd, worktree, task_id)
+                    task_tree.write_tree_atomic(task_tree.tree_path(state_dir(), parent_id), tree_data)
+                    return _write_quota_reg_and_emit(reg, blocked[worker])
+            else:
+                try:
+                    chosen2, worker2, resolved_model2 = resolve_row(
+                        row, preferred=alias, state=state, exclude_family=exclude_family,
+                        blocked_providers=blocked)
+                except UsageError:
+                    _rollback_worktree(cwd, worktree, task_id)
+                    task_tree.write_tree_atomic(task_tree.tree_path(state_dir(), parent_id), tree_data)
+                    return _write_quota_reg_and_emit(reg, "; ".join(blocked.values()))
+                if chosen2 != chosen:
+                    print("FALLBACK: %s tree-quota -> %s" % (chosen, chosen2))
+                    reg["fallback"] = {"from": alias, "to": chosen2, "reason": "tree-quota"}
+                    chosen, worker, model = chosen2, worker2, resolved_model2
+                    reg["worker"] = worker
+                    reg["model"] = model
+                    reg["alias"] = chosen
+                    reg["effort"] = ROW_EFFORT.get(row) if (args.effort is None and worker == "codex") else args.effort
+                    stall = args.stall if args.stall is not None else default_stall(chosen)
+        timeout = _clamp_l2_timeout(task_tree, parent_id, timeout)
+        reg["timeout"] = timeout
+        _commit_l2_launch(task_tree, tree_data, parent_id, reg, prompt, detach, True,
+                          timeout, stall, args.cmd_stall, args.pinned, args.stall)
+    if detach:
+        print("%s | RUNNING" % display_name(reg))
+        return 0
     execute(reg, prompt, True, timeout, stall, args.cmd_stall)
     if twin_hop(reg, args.pinned, prompt, args):
         print("FALLBACK: %s %s -> %s" % (reg["fallback"]["from"], reg["fallback"]["reason"],
@@ -1859,6 +2160,9 @@ def cmd_reply(args):
     depth = caller_depth()
     if depth >= 2:
         raise UsageError("max task depth (2) reached: L2 workers cannot reply to tasks")
+    detach = bool(getattr(args, "detach", False))
+    if detach and depth != 1:
+        raise UsageError("--detach is only supported at TASK_DEPTH=1")
     reg = refresh(load_reg(args.id))
     if depth == 1:
         if reg.get("parent_id") != os.environ.get("TASK_PARENT_ID"):
@@ -1876,12 +2180,72 @@ def cmd_reply(args):
     stall = args.stall if args.stall is not None else default_stall(reg.get("alias") or model_alias(reg["worker"], reg["model"]))
     cmd_stall = args.cmd_stall if args.cmd_stall is not None else reg.get("cmd_stall", 1800)
     reg["watch_paths"] = resolve_watch_paths(args.watch, work_dir(reg), reg.get("watch_paths", []))
-    reg["replies"] = reg.get("replies", 0) + 1
     message = args.message
     if CONTRACT_FOOTER not in message:
         message += ("" if message.endswith("\n") else "\n") + "\n" + CONTRACT_FOOTER
+    if depth == 0:
+        reg["replies"] = reg.get("replies", 0) + 1
+        execute(reg, message, False, timeout, stall, cmd_stall)
+        return emit(reg)
+
+    parent_id = reg["parent_id"]
+    task_tree = _load_sibling("task_tree.py")
+    with task_tree.tree_lock(state_dir(), parent_id):
+        tree_data = task_tree.read_tree(state_dir(), parent_id)
+        if tree_data is None:
+            tree_data = task_tree.init_tree(state_dir(), parent_id, quota_reader=_quota_reader)
+        children = task_tree.children_of(state_dir(), parent_id, refresh_fn=refresh)
+        reason_kind, reason_msg = task_tree.check_concurrency_and_turns(
+            tree_data, children, MAX_CONCURRENT_L2, MAX_TREE_TURNS)
+        if reason_kind == "concurrency":
+            raise UsageError("L1 concurrency cap (%d) reached for %s; wait for running L2 tasks first"
+                             % (MAX_CONCURRENT_L2, parent_id))
+        if reason_kind == "turns":
+            return _write_quota_reg_and_emit(reg, reason_msg)
+        blocked = task_tree.blocked_tree_providers(
+            tree_data, _quota_reader, TREE_QUOTA_FLOOR_PCT, TREE_QUOTA_BUDGET_PCT)
+        if reg["worker"] in blocked:
+            task_tree.write_tree_atomic(task_tree.tree_path(state_dir(), parent_id), tree_data)
+            return _write_quota_reg_and_emit(reg, blocked[reg["worker"]])
+        timeout = _clamp_l2_timeout(task_tree, parent_id, timeout)
+        reg["replies"] = reg.get("replies", 0) + 1
+        _commit_l2_launch(task_tree, tree_data, parent_id, reg, message, detach, False,
+                          timeout, stall, cmd_stall, False, args.stall)
+    if detach:
+        print("%s | RUNNING" % display_name(reg))
+        return 0
     execute(reg, message, False, timeout, stall, cmd_stall)
     return emit(reg)
+
+
+def _cmd_detached_run(task_id):
+    parent_id = os.environ.get("TASK_PARENT_ID", "").strip()
+    task_tree = _load_sibling("task_tree.py")
+    if parent_id:
+        with task_tree.tree_lock(state_dir(), parent_id):
+            pass
+    reg = load_reg(task_id)
+    if not parent_id and reg.get("parent_id"):
+        with task_tree.tree_lock(state_dir(), reg["parent_id"]):
+            pass
+        reg = load_reg(task_id)
+    launch = reg.pop("_detached", None) or {}
+    prompt_path = os.path.join(log_dir(), task_id + ".prompt")
+    try:
+        with open(prompt_path, "rb") as handle:
+            prompt = handle.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise UsageError("cannot read detached prompt: %s" % error)
+    start = bool(launch.get("start", True))
+    timeout = int(launch.get("timeout", reg.get("timeout", 1800)))
+    alias = reg.get("alias") or model_alias(reg["worker"], reg["model"])
+    stall = int(launch.get("stall", default_stall(alias)))
+    cmd_stall = int(launch.get("cmd_stall", reg.get("cmd_stall", 1800)))
+    execute(reg, prompt, start, timeout, stall, cmd_stall)
+    if start:
+        twin_args = argparse.Namespace(stall=launch.get("raw_stall"), cmd_stall=cmd_stall)
+        twin_hop(reg, bool(launch.get("pinned", False)), prompt, twin_args)
+    return EXIT_CODES.get(reg.get("state"), 1)
 
 
 def cmd_test(args):
@@ -1934,7 +2298,8 @@ def cmd_test(args):
                     start_args = argparse.Namespace(
                         positionals=[worker, task_id, brief], model=model, effort=effort,
                         row=ROW_OF_ALIAS.get(alias), pinned=alias in OWNER_ONLY,
-                        write=False, cwd=cwd, timeout=default_timeout(alias), stall=None,
+                        write=False, cwd=cwd, review_of=None, detach=False,
+                        timeout=default_timeout(alias), stall=None,
                         cmd_stall=1800, watch=[])
                     output = io.StringIO()
                     begin = time.monotonic()
@@ -1951,6 +2316,7 @@ def cmd_test(args):
                         detail = _test_error(start_reg)
                     elif args.resume:
                         reply_args = argparse.Namespace(id=task_id, message="What word?",
+                                                        detach=False,
                                                         timeout=default_timeout(alias), stall=None,
                                                         cmd_stall=None, watch=[])
                         output = io.StringIO()
@@ -2040,6 +2406,16 @@ def _test_full_report(reg):
 def cmd_status(args):
     reg = refresh(load_reg(args.id))
     text, code = render(reg)
+    lines = text.splitlines()
+    task_tree = _load_sibling("task_tree.py")
+    parent_line = task_tree.format_parent_line(reg)
+    if parent_line:
+        lines.insert(-1, parent_line)
+    children = task_tree.children_of(state_dir(), reg["id"], refresh_fn=refresh)
+    children_block = task_tree.format_children_block(children)
+    if children_block:
+        for child_line in children_block.splitlines():
+            lines.insert(-1, child_line)
     runs = reg.get("runs") or []
     run = runs[-1] if runs else {}
     first_output = run.get("first_output_s")
@@ -2052,11 +2428,84 @@ def cmd_status(args):
         except (TypeError, ValueError):
             total = None
         if total is not None:
-            lines = text.splitlines()
             lines.insert(-1, "timing: first output %.1fs, total %.1fs" % (first_output, total))
-            text = "\n".join(lines)
-    print(text)
+    print("\n".join(lines))
     return code
+
+
+def cmd_wait(args):
+    depth = caller_depth()
+    if depth >= 2:
+        raise UsageError("max task depth (2) reached: L2 workers cannot wait on tasks")
+    ids = list(dict.fromkeys(args.ids))
+    caller_parent = os.environ.get("TASK_PARENT_ID", "").strip()
+    for tid in ids:
+        reg = refresh(load_reg(tid))
+        if caller_parent and tid == caller_parent:
+            raise UsageError("cannot wait on self (%s)" % tid)
+        if depth == 1 and reg.get("parent_id") != caller_parent:
+            raise UsageError("depth 1 worker cannot wait on non-child task %s" % tid)
+    task_tree = _load_sibling("task_tree.py")
+    start_mono = time.monotonic()
+    last_heartbeat = start_mono
+    timed_out = False
+    while True:
+        regs = [refresh(load_reg(tid)) for tid in ids]
+        if args.any:
+            if any(r.get("state") != "RUNNING" for r in regs):
+                break
+        else:
+            if all(r.get("state") != "RUNNING" for r in regs):
+                break
+        now_mono = time.monotonic()
+        elapsed = now_mono - start_mono
+        if args.timeout is not None and elapsed >= args.timeout:
+            timed_out = True
+            break
+        if now_mono - last_heartbeat >= WAIT_HEARTBEAT_SECONDS:
+            running_ids = [r["id"] for r in regs if r.get("state") == "RUNNING"]
+            print("waiting (%ds): %d/%d running: %s" %
+                  (int(elapsed), len(running_ids), len(regs), ", ".join(running_ids)),
+                  file=sys.stderr, flush=True)
+            last_heartbeat = now_mono
+        sleep_for = WAIT_POLL_SECONDS
+        if args.timeout is not None:
+            sleep_for = min(sleep_for, max(0.0, args.timeout - elapsed))
+        time.sleep(sleep_for)
+    print("\n\n".join(render(r)[0] for r in regs))
+    return task_tree.aggregate_wait_exit_code(regs, timed_out=timed_out, any_mode=args.any)
+
+
+def cmd_kill(args):
+    depth = caller_depth()
+    if depth >= 2:
+        raise UsageError("max task depth (2) reached: L2 workers cannot kill tasks")
+    ids = list(dict.fromkeys(args.ids))
+    caller_parent = os.environ.get("TASK_PARENT_ID", "").strip()
+    regs = [refresh(load_reg(tid)) for tid in ids]
+    if depth == 1:
+        for reg in regs:
+            if reg.get("parent_id") != caller_parent:
+                raise UsageError("depth 1 worker cannot kill unrelated task %s" % reg["id"])
+    running = [reg for reg in regs if reg.get("state") == "RUNNING"]
+    if running:
+        _signal_and_wait_grace(running, grace_seconds=2.0)
+        for reg in running:
+            fresh = load_reg(reg["id"])
+            if fresh.get("state") != "RUNNING":
+                continue
+            if fresh.get("depth", 1) == 1:
+                _kill_children(fresh["id"])
+            wpid = fresh.get("worker_pid")
+            pid = fresh.get("pid")
+            if isinstance(wpid, int):
+                _kill_worker(wpid)
+            if isinstance(pid, int):
+                _kill_worker(pid)
+            finish(fresh, "FAIL", {"state": "FAIL", "answer": "killed by task kill"})
+    final_regs = [refresh(load_reg(tid)) for tid in ids]
+    print("\n\n".join(render(r)[0] for r in final_regs))
+    return 0
 
 
 def cmd_list(args):
@@ -2116,6 +2565,7 @@ def build_parser():
     start.add_argument("--write", action="store_true", help="work in a new worktree on branch task/<id>")
     start.add_argument("--cwd")
     start.add_argument("--review-of")
+    start.add_argument("--detach", action="store_true", help="start L2 task detached in background (depth 1 only)")
     start.add_argument("--timeout", type=int, default=None)
     start.add_argument("--stall", type=int)
     start.add_argument("--cmd-stall", type=int, default=1800)
@@ -2126,10 +2576,17 @@ def build_parser():
     reply = sub.add_parser("reply", help="send a follow-up message to the worker session")
     reply.add_argument("id")
     reply.add_argument("message")
+    reply.add_argument("--detach", action="store_true", help="reply to L2 task detached in background (depth 1 only)")
     reply.add_argument("--timeout", type=int)
     reply.add_argument("--stall", type=int)
     reply.add_argument("--cmd-stall", type=int)
     reply.add_argument("--watch", action="append", default=[])
+    wait = sub.add_parser("wait", help="wait for detached L2 tasks to finish")
+    wait.add_argument("ids", nargs="+")
+    wait.add_argument("--any", action="store_true", help="return as soon as any task stops running")
+    wait.add_argument("--timeout", type=int)
+    kill = sub.add_parser("kill", help="stop running tasks")
+    kill.add_argument("ids", nargs="+")
     status = sub.add_parser("status", help="print a task's state and report")
     status.add_argument("id")
     sub.add_parser("list", help="list all tasks")
@@ -2160,7 +2617,14 @@ def find_optional_script(name):
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if len(raw_argv) == 2 and raw_argv[0] == "--_run":
+        try:
+            return _cmd_detached_run(raw_argv[1])
+        except UsageError as error:
+            print("task: %s" % error, file=sys.stderr)
+            return 2
+    args = build_parser().parse_args(raw_argv)
     try:
         for name in ("timeout", "stall", "cmd_stall"):
             value = getattr(args, name, None)
@@ -2179,7 +2643,8 @@ def main(argv=None):
         if args.command == "clean":
             script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "clean-sessions.py")
             return subprocess.call([sys.executable, script])
-        return {"test": cmd_test, "start": cmd_start, "resolve": cmd_resolve, "reply": cmd_reply, "status": cmd_status, "list": cmd_list,
+        return {"test": cmd_test, "start": cmd_start, "resolve": cmd_resolve, "reply": cmd_reply,
+                "wait": cmd_wait, "kill": cmd_kill, "status": cmd_status, "list": cmd_list,
                 "on": cmd_switch, "off": cmd_switch, "workers": cmd_workers}[args.command](args)
     except UsageError as error:
         print("task: %s" % error, file=sys.stderr)
