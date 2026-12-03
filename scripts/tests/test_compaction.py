@@ -176,5 +176,163 @@ class CompactionConfigTests(unittest.TestCase):
         self.assertFalse(self.mod.gemini_cleanup_backups("conv-1", enabled=True, runner=err_run))
 
 
+class CompactionRolloverTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_compaction_threshold_aligned_with_measured_windows(self):
+        self.assertEqual(self.mod.compaction_threshold(None), 250000)
+        self.assertEqual(self.mod.compaction_threshold("luna"), 250000)
+        self.assertEqual(self.mod.compaction_threshold("hydrogen"), 250000)
+        self.assertEqual(self.mod.compaction_threshold("sonnet"), 160000)
+        self.assertEqual(self.mod.compaction_threshold("relay-haiku"), 160000)
+        self.assertEqual(self.mod.compaction_threshold("chatanywhere"), 217600)
+        # Aligned with Task 9 empirical OpenCode v2.0.25 limits:
+        # deepseek (1M context) -> 250,000; deepseek-free (200k context) -> 160,000 (80%).
+        self.assertEqual(self.mod.compaction_threshold("deepseek"), 250000)
+        self.assertEqual(self.mod.compaction_threshold("opencode-go/deepseek-v4.1-flash"), 250000)
+        self.assertEqual(self.mod.compaction_threshold("deepseek-free"), 160000)
+        self.assertEqual(self.mod.compaction_threshold("opencode/deepseek-v4.1-flash-free"), 160000)
+        self.assertEqual(self.mod.compaction_threshold("gemini", "sonnet"), 160000)
+        self.assertEqual(self.mod.compaction_threshold("codex", "chatanywhere"), 217600)
+
+    def test_estimate_session_tokens_structured_from_session_log_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Codex: ignore pre-offset 300k, read post-offset 42,500
+            codex_log = root / "codex.log"
+            pre = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 300000}}) + "\n"
+            post = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 42500}}) + "\n"
+            codex_log.write_text(pre + post)
+            self.assertEqual(
+                self.mod.estimate_session_tokens("codex", str(codex_log), session_log_start=len(pre.encode("utf-8"))),
+                42500,
+            )
+
+            # OpenCode: tokens.input + cache.read
+            oc_log = root / "opencode.log"
+            oc_pre = json.dumps({"type": "step_finish", "part": {"type": "step-finish", "tokens": {"input": 190000, "cache": {"read": 10000}}}}) + "\n"
+            oc_post = json.dumps({"type": "step_finish", "part": {"type": "step-finish", "tokens": {"input": 12000, "cache": {"read": 8500}}}}) + "\n"
+            oc_log.write_text(oc_pre + oc_post)
+            self.assertEqual(
+                self.mod.estimate_session_tokens("opencode", str(oc_log), session_log_start=len(oc_pre.encode("utf-8"))),
+                20500,
+            )
+
+            # Relay: usage.input_tokens
+            relay_log = root / "relay.log"
+            relay_pre = json.dumps({"type": "result", "usage": {"input_tokens": 240000}}) + "\n"
+            relay_post = json.dumps({"type": "result", "usage": {"input_tokens": 155000, "output_tokens": 400}}) + "\n"
+            relay_log.write_text(relay_pre + relay_post)
+            self.assertEqual(
+                self.mod.estimate_session_tokens("relay", str(relay_log), session_log_start=len(relay_pre.encode("utf-8"))),
+                155000,
+            )
+
+    def test_estimate_session_tokens_agy_excludes_duplicate_text_deltas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prompt_file = root / "task.prompt"
+            prompt_file.write_bytes(b"p" * 4000)
+            agy_log = root / "agy.log"
+
+            pre_event = json.dumps({
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": "X" * 40000},
+            }) + "\n"
+            chunk = "A" * 2000
+            post_events = [
+                json.dumps({"event": "step_update", "step_update": {"step_index": 0, "step_type": "user_input", "state": "DONE", "text_delta": "p" * 4000}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "DONE", "output": "T" * 4000}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": chunk}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": chunk}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": chunk}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "state": "DONE", "text_delta": chunk}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "A" * 8000}}),
+            ]
+            agy_log.write_text(pre_event + "\n".join(post_events) + "\n")
+
+            est = self.mod.estimate_session_tokens(
+                "gemini",
+                str(agy_log),
+                session_log_start=len(pre_event.encode("utf-8")),
+                prompt_path=str(prompt_file),
+            )
+            # prompt (4000) + tool output (4000) + final agy_result (8000) = 16000 bytes -> 4000 tokens
+            self.assertEqual(est, 4000)
+
+    def test_format_compaction_warning(self):
+        self.assertEqual(
+            self.mod.format_compaction_warning("gemini", "t-123", 250000),
+            "WARN: gemini session t-123 exceeded 250000 est. tokens without native compaction",
+        )
+
+    def test_build_rollover_preamble_packs_artifacts_and_caps_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "none"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True, capture_output=True)
+            tracked = repo / "tracked.py"
+            tracked.write_text("line1\n")
+            subprocess.run(["git", "-C", str(repo), "add", "tracked.py"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            tracked.write_text("line1\nline2\n")
+            (repo / "new_file.txt").write_text("untracked\n")
+
+            brief = Path(tmp) / "brief.md"
+            brief.write_text("Implement feature X cleanly.")
+            reg = {
+                "id": "t-1",
+                "brief_path": str(brief),
+                "cwd": str(repo),
+                "runs": [
+                    {"report": {"state": "DONE", "answer": "Step 1 done", "evidence": "a.py:1"}},
+                    {"report": {"state": "NEED-INPUT", "answer": "Step 2 partial", "evidence": "b.py:2"}},
+                ],
+            }
+            preamble = self.mod.build_rollover_preamble(reg, "Finish step 3 now.")
+            self.assertIn("Implement feature X cleanly.", preamble)
+            self.assertIn("STATE: DONE", preamble)
+            self.assertIn("ANSWER: Step 1 done", preamble)
+            self.assertIn("EVIDENCE: a.py:1", preamble)
+            self.assertIn("STATE: NEED-INPUT", preamble)
+            self.assertIn("tracked.py", preamble)
+            self.assertIn("new_file.txt", preamble)
+            self.assertIn("Finish step 3 now.", preamble)
+            self.assertLessEqual(len(preamble.encode("utf-8")), 8000)
+
+            # Missing brief falls back cleanly
+            reg_missing = {
+                "id": "t-2",
+                "brief_path": str(Path(tmp) / "does-not-exist.md"),
+                "cwd": str(repo),
+                "runs": [],
+            }
+            p_missing = self.mod.build_rollover_preamble(reg_missing, "Proceed.")
+            self.assertIn("original brief unavailable", p_missing)
+            self.assertIn("Proceed.", p_missing)
+
+            # Oversized brief + oversized multi-byte reports still capped <= 8000 UTF-8 bytes deterministically
+            huge_brief = Path(tmp) / "huge.md"
+            huge_brief.write_text("brief-\u20ac-" * 4000)
+            reg_huge = {
+                "id": "t-3",
+                "brief_path": str(huge_brief),
+                "cwd": str(repo),
+                "runs": [
+                    {"report": {"state": "DONE", "answer": "ans-\u00fc-" * 600, "evidence": "ev-" * 400}}
+                    for _ in range(5)
+                ],
+            }
+            p1 = self.mod.build_rollover_preamble(reg_huge, "Reply payload here.")
+            p2 = self.mod.build_rollover_preamble(reg_huge, "Reply payload here.")
+            self.assertEqual(p1, p2)
+            self.assertLessEqual(len(p1.encode("utf-8")), 8000)
+            self.assertIn("Reply payload here.", p1)
+
+
 if __name__ == "__main__":
     unittest.main()
