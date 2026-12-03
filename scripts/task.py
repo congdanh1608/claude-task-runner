@@ -1032,6 +1032,9 @@ def _worktree_snapshot(root, max_entries=20000, max_seconds=0.25):
     return snapshot
 
 
+SNAPSHOT_POLL_SECONDS = 1.0
+
+
 class _SnapshotPoller:
     """Run at most one bounded snapshot in the background."""
     def __init__(self, root, initial):
@@ -1042,6 +1045,7 @@ class _SnapshotPoller:
         self.running = False
         self.last_start = time.monotonic()
         self.baseline = initial
+        self.interval = float(os.environ.get("TASK_SNAPSHOT_POLL", SNAPSHOT_POLL_SECONDS))
 
     def poll(self, now):
         with self.lock:
@@ -1055,7 +1059,7 @@ class _SnapshotPoller:
                     self.baseline = current
             else:
                 changed = False
-            if not self.running and now - self.last_start >= 1.0:
+            if not self.running and now - self.last_start >= self.interval:
                 self.running = True
                 self.last_start = now
                 thread = threading.Thread(target=self._scan, daemon=True)

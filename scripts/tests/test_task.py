@@ -589,9 +589,9 @@ class ResolveTests(RunnerCase):
                 for label, off_names, expected_tuple, expected_resolve in scenarios:
                     with self.subTest(row=row, scenario=label):
                         for name in all_names:
-                            self.task("on", name)
-                        if off_names:
-                            self.switches(*off_names)
+                            mod.switch_file_update(name, True)
+                        for name in off_names:
+                            mod.switch_file_update(name, False)
                         res = self.task("resolve", row)
                         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                         self.assertEqual(res.stdout, expected_resolve + "\n")
@@ -599,8 +599,9 @@ class ResolveTests(RunnerCase):
                                          expected_tuple)
                 with self.subTest(row=row, scenario="all_off"):
                     for name in all_names:
-                        self.task("on", name)
-                    self.switches("gemini", "codex", "opencode", "chatanywhere")
+                        mod.switch_file_update(name, True)
+                    for name in ("gemini", "codex", "opencode", "chatanywhere"):
+                        mod.switch_file_update(name, False)
                     res = self.task("resolve", row)
                     self.assertEqual(res.returncode, 2)
                     self.assertIn("all workers for row %s are off" % row, res.stdout + res.stderr)
@@ -685,23 +686,25 @@ class WorkerSwitchTests(RunnerCase):
         self.assertNotIn("running-without-id", result.stdout)
 
     def test_fallback_rows_and_skip_two_off_entries(self):
+        mod = load_module()
         cases = [("search", "luna", "deepseek", "opencode-go/deepseek-v4.1-flash"),
                  ("code", "hydrogen", "luna", "gpt-6-luna"),
                  ("review", "neon-medium", "sol", "gpt-6.1-sol"),
                  ("cross", "carbon", "sol", "gpt-6.1-sol"),
                  ("mechanical", "hydrogen-low", "luna", "gpt-6-luna")]
-        for index, (row, disabled, chosen, model) in enumerate(cases):
-            with self.subTest(row=row):
-                for name in ("sol", "luna", "deepseek-free", "deepseek", "flash", "hydrogen", "hydrogen-low", "carbon",
-                             "neon-medium", "sonnet", "codex", "opencode", "gemini"):
-                    self.task("on", name)
-                self.switches(disabled)
-                res = self.task("start", "row%d" % index, self.brief(), "--row", row,
-                                "--cwd", str(self.work))
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                self.assertIn("FALLBACK: %s off -> %s" % (disabled, chosen), res.stdout)
-                self.assertEqual(self.reg("row%d" % index)["model"], model)
-                self.assertEqual(self.reg("row%d" % index)["fallback"], {"from": disabled, "to": chosen})
+        with mock.patch.dict(os.environ, {"TASK_STATE_DIR": str(self.state)}):
+            for index, (row, disabled, chosen, model) in enumerate(cases):
+                with self.subTest(row=row):
+                    for name in ("sol", "luna", "deepseek-free", "deepseek", "flash", "hydrogen", "hydrogen-low",
+                                 "carbon", "neon-medium", "sonnet", "codex", "opencode", "gemini"):
+                        mod.switch_file_update(name, True)
+                    mod.switch_file_update(disabled, False)
+                    res = self.task("start", "row%d" % index, self.brief(), "--row", row,
+                                    "--cwd", str(self.work))
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("FALLBACK: %s off -> %s" % (disabled, chosen), res.stdout)
+                    self.assertEqual(self.reg("row%d" % index)["model"], model)
+                    self.assertEqual(self.reg("row%d" % index)["fallback"], {"from": disabled, "to": chosen})
 
     def test_mechanical_fallback_skips_two_off_entries(self):
         self.switches("hydrogen-low", "luna")
@@ -870,6 +873,71 @@ class WorkerSwitchTests(RunnerCase):
 
 
 class StartTests(RunnerCase):
+    @contextlib.contextmanager
+    def _fake_clock(self, task, step=0.5, real_wait_cap=0.02):
+        clock = [0.0]
+        base_time = time.time()
+        real_popen = task.subprocess.Popen
+
+        def fake_popen(cmd, *args, **kwargs):
+            proc = real_popen(cmd, *args, **kwargs)
+            if Path(cmd[0]).name not in ("ps", "git"):
+                orig_wait = proc.wait
+
+                def fast_wait(timeout=None):
+                    if timeout is not None:
+                        try:
+                            return orig_wait(timeout=min(timeout, real_wait_cap))
+                        except subprocess.TimeoutExpired:
+                            clock[0] += step
+                            raise
+                    return orig_wait()
+
+                proc.wait = fast_wait
+            return proc
+
+        with mock.patch.object(task.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(task.time, "time", side_effect=lambda: base_time + clock[0]), \
+                mock.patch.object(task.subprocess, "Popen", side_effect=fake_popen):
+            yield clock
+
+    def _run_in_process(self, task, argv, extra_env=None, stall_override=None,
+                        cmd_stall_override=None, fake_codex_script=None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        if fake_codex_script is not None:
+            fast_bin = Path(self.tmp.name) / "fast-bin"
+            fast_bin.mkdir(exist_ok=True)
+            codex_bin = fast_bin / "codex"
+            codex_bin.write_text(fake_codex_script)
+            codex_bin.chmod(0o755)
+            env["PATH"] = str(fast_bin) + os.pathsep + env["PATH"]
+        out = io.StringIO()
+        err = io.StringIO()
+        orig_run_worker = task.run_worker
+
+        def wrapped_run_worker(*args, **kwargs):
+            args = list(args)
+            if stall_override is not None:
+                if "stall" in kwargs:
+                    kwargs["stall"] = stall_override
+                else:
+                    args[5] = stall_override
+            if cmd_stall_override is not None:
+                if "cmd_stall" in kwargs:
+                    kwargs["cmd_stall"] = cmd_stall_override
+                else:
+                    args[7] = cmd_stall_override
+            return orig_run_worker(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(task, "run_worker", side_effect=wrapped_run_worker), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = task.main(argv)
+        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
     def test_codex_done_session_and_report(self):
         res = self.start("codex", "t1")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -923,7 +991,11 @@ class StartTests(RunnerCase):
         self.assertEqual(reg["report"]["answer"], "no result contract")
 
     def test_silent_run_records_null_first_output(self):
-        self.start("codex", "silent-output", "--stall", "1", FAKE_MODE="silent", TASK_CPU_POLL="0.2")
+        task = load_module()
+        with self._fake_clock(task, step=0.5):
+            self._run_in_process(
+                task, ["start", "codex", "silent-output", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+                extra_env={"FAKE_MODE": "silent", "TASK_CPU_POLL": "100"})
         self.assertIsNone(self.reg("silent-output")["runs"][0]["first_output_s"])
 
     def test_no_session_start_ok_reply_refused(self):
@@ -935,9 +1007,13 @@ class StartTests(RunnerCase):
         self.assertIn("worker gave no session id; start a new task", rep.stdout + rep.stderr)
 
     def test_stall_kills_process_group(self):
-        t0 = time.time()
-        res = self.start("codex", "t5", "--stall", "1", FAKE_MODE="silent", TASK_CPU_POLL="0.2")
-        self.assertLess(time.time() - t0, 4.2)
+        task = load_module()
+        with self._fake_clock(task, step=0.5):
+            t0 = time.time()
+            res = self._run_in_process(
+                task, ["start", "codex", "t5", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+                extra_env={"FAKE_MODE": "silent", "TASK_CPU_POLL": "100"})
+            self.assertLess(time.time() - t0, 4.2)
         self.assertEqual(res.returncode, 1)
         reg = self.reg("t5")
         self.assertEqual(reg["state"], "FAIL")
@@ -956,13 +1032,34 @@ class StartTests(RunnerCase):
             self.fail("child survived the group kill")
 
     def test_silent_cpu_busy_child_is_not_killed(self):
-        result = self.start("codex", "busy", "--stall", "1", FAKE_MODE="busy", TASK_CPU_POLL="0.2")
+        task = load_module()
+        script = (
+            "#!/bin/bash\n"
+            "python3 -c 'import time; end=time.time()+1.2\nwhile time.time()<end: pass' &\n"
+            "wait\n"
+            "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
+            "'STATE: DONE\nANSWER: busy work complete\nEVIDENCE: fake:1\nMISSING:'\n"
+        )
+        result = self._run_in_process(
+            task, ["start", "codex", "busy", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+            extra_env={"TASK_CPU_POLL": "0.1", "TASK_SNAPSHOT_POLL": "0.1"},
+            stall_override=0.25, fake_codex_script=script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.reg("busy")["state"], "DONE")
 
     def test_detached_descendant_cpu_counts_as_live(self):
-        result = self.start("codex", "detached-busy", "--stall", "1", FAKE_MODE="detached_busy",
-                            TASK_CPU_POLL="0.2")
+        task = load_module()
+        script = (
+            "#!/bin/bash\n"
+            "python3 -c 'import subprocess,sys; p=subprocess.Popen([sys.executable,\"-c\","
+            "\"import time; end=time.time()+1.2\\nwhile time.time()<end: pass\"],start_new_session=True); p.wait()'\n"
+            "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
+            "'STATE: DONE\nANSWER: detached CPU work complete\nEVIDENCE: fake:1\nMISSING:'\n"
+        )
+        result = self._run_in_process(
+            task, ["start", "codex", "detached-busy", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+            extra_env={"TASK_CPU_POLL": "0.1", "TASK_SNAPSHOT_POLL": "0.1"},
+            stall_override=0.25, fake_codex_script=script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.reg("detached-busy")["state"], "DONE")
 
@@ -972,8 +1069,11 @@ class StartTests(RunnerCase):
         self.assertTrue(task._cpu_increased({100: 0.0, 101: 0.0}, {100: 0.0, 101: 0.01}))
 
     def test_kill_reaches_detached_idle_descendant(self):
-        result = self.start("codex", "detached-idle", "--stall", "1", FAKE_MODE="detached_idle",
-                            TASK_CPU_POLL="0.2")
+        task = load_module()
+        with self._fake_clock(task, step=0.25):
+            result = self._run_in_process(
+                task, ["start", "codex", "detached-idle", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+                extra_env={"FAKE_MODE": "detached_idle", "TASK_CPU_POLL": "100"})
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         pid = int((self.fake_dir / "child.pid").read_text())
         for _ in range(20):
@@ -990,14 +1090,28 @@ class StartTests(RunnerCase):
         self.fail("detached descendant survived worker-tree kill: " + detail + "; " + result.stdout)
 
     def test_silent_file_writes_are_live(self):
-        result = self.start("codex", "writing", "--stall", "1", FAKE_MODE="writing", TASK_CPU_POLL="0.2")
+        task = load_module()
+        script = (
+            "#!/bin/bash\n"
+            "python3 -c 'import os,time\np=os.path.join(os.getcwd(),\"work-output.txt\")\n"
+            "end=time.time()+1.2\nwhile time.time()<end:\n open(p,\"a\").write(\"working\\\\n\")\n time.sleep(.05)'\n"
+            "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
+            "'STATE: DONE\nANSWER: file work complete\nEVIDENCE: fake:1\nMISSING:'\n"
+        )
+        result = self._run_in_process(
+            task, ["start", "codex", "writing", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+            extra_env={"TASK_CPU_POLL": "100", "TASK_SNAPSHOT_POLL": "0.05"},
+            stall_override=0.25, fake_codex_script=script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.work / "work-output.txt").exists())
 
     def test_stall_report_contains_partial_and_produced_files(self):
+        task = load_module()
         (self.work / "untouched-fixture.txt").write_text("baseline")
-        result = self.start("codex", "salvage", "--stall", "1", FAKE_MODE="silent_salvage",
-                            TASK_CPU_POLL="0.2")
+        with self._fake_clock(task, step=0.5):
+            result = self._run_in_process(
+                task, ["start", "codex", "salvage", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+                extra_env={"FAKE_MODE": "silent_salvage", "TASK_CPU_POLL": "100"})
         self.assertEqual(result.returncode, 1)
         reg = self.reg("salvage")
         answer = reg["report"]["answer"]
@@ -1011,8 +1125,11 @@ class StartTests(RunnerCase):
         self.assertIn("TSV exported to result.tsv", status.stdout)
 
     def test_tool_event_json_is_never_used_as_partial_salvage(self):
-        result = self.start("codex", "tool-output", "--stall", "1", FAKE_MODE="tool_silent",
-                            TASK_CPU_POLL="0.2")
+        task = load_module()
+        with self._fake_clock(task, step=0.5):
+            result = self._run_in_process(
+                task, ["start", "codex", "tool-output", self.brief(), "--cwd", str(self.work), "--stall", "1"],
+                extra_env={"FAKE_MODE": "tool_silent", "TASK_CPU_POLL": "100"})
         self.assertEqual(result.returncode, 1)
         reg = self.reg("tool-output")
         self.assertEqual(reg["report"]["partial"], "(none)")
@@ -1046,12 +1163,14 @@ class StartTests(RunnerCase):
         task = load_module()
         started = time.time()
         env = dict(self.env, FAKE_MODE="silent", TASK_CPU_POLL="100")
-        with mock.patch.dict(os.environ, env), mock.patch.object(
-                task, "_worktree_snapshot", side_effect=lambda *args, **kwargs: (time.sleep(1.2) or {})):
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(task, "SNAPSHOT_POLL_SECONDS", 0.02), \
+                mock.patch.object(task, "_worktree_snapshot",
+                                  side_effect=lambda *args, **kwargs: (time.sleep(0.25) or {})):
             kind, _ = task.run_worker([str(FAKE / "codex")], str(self.work), str(self.logs / "slow.log"),
-                                      str(self.logs / "slow.err"), 1.1, 100, {})
+                                      str(self.logs / "slow.err"), 0.08, 100, {})
         self.assertEqual(kind, "timeout")
-        self.assertLess(time.time() - started, 1.7)
+        self.assertLess(time.time() - started, 0.25)
 
     def _run_preloaded_worker(self, stdout=b"", stderr=b"", poll_side_effect=None, write_on_poll=False):
         task = load_module()
@@ -1170,23 +1289,34 @@ class StartTests(RunnerCase):
         task = load_module()
         calls = []
         env = dict(self.env, FAKE_MODE="silent", TASK_CPU_POLL="100")
-        with mock.patch.dict(os.environ, env), mock.patch.object(
-                task, "_worktree_snapshot", side_effect=lambda *args, **kwargs: calls.append(1) or {}):
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(task, "SNAPSHOT_POLL_SECONDS", 0.1), \
+                mock.patch.object(task, "_worktree_snapshot",
+                                  side_effect=lambda *args, **kwargs: calls.append(1) or {}):
             kind, _ = task.run_worker([str(FAKE / "codex")], str(self.work), str(self.logs / "throttle.log"),
-                                      str(self.logs / "throttle.err"), 1.4, 100, {})
+                                      str(self.logs / "throttle.err"), 0.14, 100, {})
         self.assertEqual(kind, "timeout")
         self.assertEqual(len(calls), 1)
 
     def test_total_timeout(self):
-        res = self.start("codex", "t5b", "--timeout", "2", "--stall", "100", FAKE_MODE="silent")
+        task = load_module()
+        with self._fake_clock(task, step=0.5):
+            res = self._run_in_process(
+                task, ["start", "codex", "t5b", self.brief(), "--cwd", str(self.work), "--timeout", "2",
+                       "--stall", "100"],
+                extra_env={"FAKE_MODE": "silent", "TASK_CPU_POLL": "100"})
         self.assertEqual(res.returncode, 1)
         self.assertIn("timeout", self.reg("t5b")["report"]["answer"])
 
     def test_command_in_progress_uses_cmd_stall_cap_and_still_warns(self):
-        started = time.time()
-        result = self.start("codex", "command-cap", "--stall", "1", "--cmd-stall", "2",
-                            FAKE_MODE="command_hang", TASK_CPU_POLL="0.2")
-        elapsed = time.time() - started
+        task = load_module()
+        with self._fake_clock(task, step=0.5):
+            started = time.time()
+            result = self._run_in_process(
+                task, ["start", "codex", "command-cap", self.brief(), "--cwd", str(self.work), "--stall", "1",
+                       "--cmd-stall", "2"],
+                extra_env={"FAKE_MODE": "command_hang", "TASK_CPU_POLL": "100"})
+            elapsed = time.time() - started
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("killed: stall", self.reg("command-cap")["report"]["answer"])
         self.assertGreaterEqual(elapsed, 1.8)
@@ -1195,33 +1325,54 @@ class StartTests(RunnerCase):
                       Path(self.reg("command-cap")["raw_log"] + ".err").read_text())
 
     def test_command_in_progress_still_obeys_hard_timeout(self):
-        result = self.start("codex", "command-timeout", "--timeout", "1", "--stall", "1",
-                            "--cmd-stall", "100", FAKE_MODE="command_hang", TASK_CPU_POLL="0.2")
+        task = load_module()
+        with self._fake_clock(task, step=0.5):
+            result = self._run_in_process(
+                task, ["start", "codex", "command-timeout", self.brief(), "--cwd", str(self.work), "--timeout", "1",
+                       "--stall", "1", "--cmd-stall", "100"],
+                extra_env={"FAKE_MODE": "command_hang", "TASK_CPU_POLL": "100"})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.reg("command-timeout")["kill_reason"], "timeout")
 
     def test_model_stall_defaults(self):
+        task = load_module()
         cases = (("codex", "gpt-6-luna", 180), ("codex", "gpt-6.1-sol", 300),
                  ("gemini", "gemini-3.8-flash-high", 180),
                  ("opencode", "opencode-go/deepseek-v4.1-flash", 180))
         for index, (worker, model, expected) in enumerate(cases):
             task_id = "stall-default-%d" % index
-            result = self.start(worker, task_id, "--model", model, FAKE_MODE="ok")
+            result = self._run_in_process(
+                task, ["start", worker, task_id, self.brief(), "--cwd", str(self.work), "--model", model],
+                extra_env={"FAKE_MODE": "ok"})
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             run = self.reg(task_id)["runs"][0]
             self.assertEqual(run["stall"], expected)
             self.assertEqual(run["cmd_stall"], 1800)
 
     def test_watch_path_persists_to_reply_and_reply_timeout_is_half_start_timeout(self):
+        task = load_module()
         watched = Path(self.tmp.name) / "script.log"
         additional = Path(self.tmp.name) / "extra.log"
-        result = self.start("codex", "watch-reply", "--timeout", "20", "--watch", str(watched),
-                            "--watch", str(additional), FAKE_MODE="ok")
+        result = self._run_in_process(
+            task, ["start", "codex", "watch-reply", self.brief(), "--cwd", str(self.work), "--timeout", "20",
+                   "--watch", str(watched), "--watch", str(additional)],
+            extra_env={"FAKE_MODE": "ok"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         reg = self.reg("watch-reply")
         self.assertEqual(reg["watch_paths"], [str(watched), str(additional)])
-        reply = self.task("reply", "watch-reply", "continue", "--stall", "1", "--cmd-stall", "2",
-                          FAKE_MODE="watchwrite", WATCH_TARGET=str(watched), TASK_CPU_POLL="100")
+        script = (
+            "#!/bin/bash\n"
+            "printf '%s\\n' '{\"type\":\"item.started\",\"item\":{\"id\":\"watch-1\",\"type\":\"command_execution\"}}'\n"
+            "python3 -c 'import os,time\np=os.environ[\"WATCH_TARGET\"]\n"
+            "end=time.time()+0.8\nwhile time.time()<end:\n open(p,\"a\").write(\"progress\\\\n\")\n time.sleep(.05)'\n"
+            "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"watch-1\",\"type\":\"command_execution\"}}'\n"
+            "python3 " + str(FAKE / "_emit.py") + " codex SESSION-codex-1 "
+            "'STATE: DONE\nANSWER: watched work complete\nEVIDENCE: fake:1\nMISSING:'\n"
+        )
+        reply = self._run_in_process(
+            task, ["reply", "watch-reply", "continue", "--stall", "1", "--cmd-stall", "2"],
+            extra_env={"WATCH_TARGET": str(watched), "TASK_CPU_POLL": "100"},
+            stall_override=0.2, cmd_stall_override=0.4, fake_codex_script=script)
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
         reg = self.reg("watch-reply")
         self.assertEqual(reg["runs"][-1]["timeout"], 10)
