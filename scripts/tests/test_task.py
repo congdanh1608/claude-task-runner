@@ -1521,12 +1521,12 @@ class AdapterTests(RunnerCase):
     def test_opencode_start_and_reply(self):
         self.assertEqual(self.start("opencode", "o1").returncode, 0)
         argv = self.argv()
-        self.assertEqual(argv[:4], ["run", "--format", "json", "-m"])
-        self.assertEqual(argv[4], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(argv[:5], ["run", "--standalone", "--format", "json", "-m"])
+        self.assertEqual(argv[5], "opencode-go/deepseek-v4.1-flash")
         self.assertEqual(self.reg("o1")["session"], "SESSION-opencode-1")
         self.assertEqual(self.reg("o1")["state"], "DONE")
         self.assertEqual(self.task("reply", "o1", "more").returncode, 0)
-        self.assertEqual(self.argv(2), ["run", "--format", "json", "-s", "SESSION-opencode-1",
+        self.assertEqual(self.argv(2), ["run", "--standalone", "--format", "json", "-s", "SESSION-opencode-1",
                                         "more\n\n" + load_module().CONTRACT_FOOTER])
 
     def test_gemini_start_and_reply(self):
@@ -1673,7 +1673,8 @@ class DeepseekTwinTests(RunnerCase):
         res = self.start("opencode", "free-pin", "--model", self.FREE, "--pinned")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.reg("free-pin")["row"], "mechanical")
-        self.assertEqual(self.argv()[4], self.FREE)
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("-m") + 1], self.FREE)
 
     def hop(self, tid, mode, *args):
         self.task("on", "deepseek-free")
@@ -1688,8 +1689,9 @@ class DeepseekTwinTests(RunnerCase):
         reg = self.reg("hop-fp")
         self.assertEqual((reg["alias"], reg["model"], reg["state"]), ("deepseek", self.PAID, "DONE"))
         self.assertEqual(reg["fallback"], {"from": "deepseek-free", "to": "deepseek", "reason": "quota"})
-        self.assertEqual(self.argv(1)[4], self.FREE)
-        self.assertEqual(self.argv(2)[4], self.PAID)
+        argv1, argv2 = self.argv(1), self.argv(2)
+        self.assertEqual(argv1[argv1.index("-m") + 1], self.FREE)
+        self.assertEqual(argv2[argv2.index("-m") + 1], self.PAID)
         self.assertEqual(len(reg["runs"]), 2)
 
     def test_paid_quota_never_hops_to_free(self):
@@ -1821,7 +1823,7 @@ class RelayWorkerTests(RunnerCase):
         self.assertNotIn("ANTHROPIC_API_KEY", env_names)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env_names)
         self.assertNotIn("TASK_STATE_DIR", env_names)
-        allowed_env = {"PATH", "HOME", "LANG", "TMPDIR", "TERM", "PWD", "SHLVL", "_",
+        allowed_env = {"PATH", "HOME", "LANG", "TMPDIR", "TERM", "PWD", "SHLVL", "_", "TASK_DEPTH",
                        "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"}
         self.assertTrue(all(name in allowed_env or name.startswith("LC_") for name in env_names))
         config = Path(self.env["HOME"]) / ".claude/state/relay-config"
@@ -2242,7 +2244,8 @@ class PerchWorkerTests(RunnerCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("FALLBACK: hydrogen-low off -> deepseek", res.stdout)
         self.assertEqual(self.reg("row")["alias"], "deepseek")
-        self.assertEqual(self.argv()[4], self.PAID)
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("-m") + 1], self.PAID)
         self.switches("perch-deepseek")
         self.assertEqual(self.task("resolve", "mechanical").stdout, "opencode - deepseek\n")
         self.task("on", "perch-deepseek")
@@ -2364,7 +2367,8 @@ class PerchWorkerTests(RunnerCase):
         reg = self.reg("free-off")
         self.assertEqual((reg["alias"], reg["worker"], reg["model"]),
                          ("deepseek", "opencode", self.PAID))
-        self.assertEqual(self.argv()[4], self.PAID)
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("-m") + 1], self.PAID)
 
     def test_perch_limit_only_uses_structured_failure_signals(self):
         mod = load_module()
@@ -2686,9 +2690,10 @@ class CoordinatorRoutingTests(RunnerCase):
         mod = load_module()
         self.assertEqual(frozenset({"search", "inventory", "mechanical", "code", "deep", "review"}),
                          mod.L2_ALLOWED_ROWS)
+        self.write_reg("l1-parent", state="RUNNING")
         for row in sorted(mod.L2_ALLOWED_ROWS):
             res = self.task("start", "l2-" + row, self.brief(), "--row", row,
-                            "--cwd", str(self.work), TASK_DEPTH="1")
+                            "--cwd", str(self.work), TASK_DEPTH="1", TASK_PARENT_ID="l1-parent")
             self.assertEqual(0, res.returncode, (row, res.stdout + res.stderr))
 
         for bad_row in ("critical", "cross", "hard", "coordinate", "escalate"):
@@ -2865,6 +2870,78 @@ class CoordinatorRoutingTests(RunnerCase):
         self.assertEqual(2, res.returncode)
         self.assertIn("read-only L1", res.stderr)
         self.assertFalse((repo / ".worktrees" / "l2-write").exists())
+
+    def test_depth0_and_depth1_registry_fields_and_env(self):
+        brief = self.brief()
+        res_l1 = self.task("start", "l1-fields", brief, "--row", "coordinate", "--cwd", str(self.work))
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        reg_l1 = self.reg("l1-fields")
+        self.assertEqual(1, reg_l1["depth"])
+        self.assertIsNone(reg_l1["parent_id"])
+        self.assertEqual(os.path.abspath(brief), reg_l1["brief_path"])
+        self.assertEqual(0, reg_l1["session_log_start"])
+        self.assertEqual([], reg_l1["prior_sessions"])
+        self.assertFalse(reg_l1["compaction_warned"])
+        self.assertEqual("DONE", reg_l1["runs"][0]["report"]["state"])
+        self.assertNotIn("worker_pid", reg_l1)
+        self.assertEqual("1", (self.fake_dir / "depth.1").read_text().strip())
+        self.assertEqual("l1-fields", (self.fake_dir / "parent_id.1").read_text().strip())
+        self.assertTrue((self.fake_dir / "parent_pid.1").read_text().strip().isdigit())
+
+        res_l2 = self.task("start", "l2-fields", brief, "--row", "code", "--cwd", str(self.work),
+                           TASK_DEPTH="1", TASK_PARENT_ID="l1-fields", TASK_PARENT_PID="4242")
+        self.assertEqual(0, res_l2.returncode, res_l2.stdout + res_l2.stderr)
+        reg_l2 = self.reg("l2-fields")
+        self.assertEqual(2, reg_l2["depth"])
+        self.assertEqual("l1-fields", reg_l2["parent_id"])
+        self.assertEqual(4242, reg_l2["parent_pid"])
+        self.assertEqual("2", (self.fake_dir / "depth.2").read_text().strip())
+
+    def test_reply_preserves_depth_and_refreshes_parent_pid(self):
+        self.write_reg("l1-p", state="RUNNING")
+        res_s = self.task("start", "l2-rep", self.brief(), "--row", "code", "--cwd", str(self.work),
+                          TASK_DEPTH="1", TASK_PARENT_ID="l1-p", TASK_PARENT_PID="1111",
+                          FAKE_ANSWER="first turn")
+        self.assertEqual(0, res_s.returncode, res_s.stdout + res_s.stderr)
+        res_r = self.task("reply", "l2-rep", "second turn",
+                          TASK_DEPTH="1", TASK_PARENT_ID="l1-p", TASK_PARENT_PID="2222",
+                          FAKE_ANSWER="second turn answer")
+        self.assertEqual(0, res_r.returncode, res_r.stdout + res_r.stderr)
+        reg = self.reg("l2-rep")
+        self.assertEqual(2222, reg["parent_pid"])
+        self.assertEqual("2", (self.fake_dir / "depth.2").read_text().strip())
+        self.assertEqual("first turn", reg["runs"][0]["report"]["answer"])
+        self.assertEqual("second turn answer", reg["runs"][1]["report"]["answer"])
+
+    def test_depth1_cannot_reply_to_unrelated_task(self):
+        self.write_reg("other-l2", state="DONE", session="SID-1", parent_id="other-l1", depth=2)
+        res = self.task("reply", "other-l2", "nope", TASK_DEPTH="1", TASK_PARENT_ID="my-l1")
+        self.assertEqual(2, res.returncode)
+
+    def test_opencode_standalone_placed_after_run_on_start_and_reply(self):
+        res_s = self.start("opencode", "oc-sa")
+        self.assertEqual(0, res_s.returncode, res_s.stdout + res_s.stderr)
+        self.assertEqual(["run", "--standalone", "--format", "json", "-m",
+                          "opencode-go/deepseek-v4.1-flash"], self.argv(1)[:6])
+        res_r = self.task("reply", "oc-sa", "more")
+        self.assertEqual(0, res_r.returncode, res_r.stdout + res_r.stderr)
+        self.assertEqual(["run", "--standalone", "--format", "json", "-s",
+                          "SESSION-opencode-1"], self.argv(2)[:6])
+
+    def test_relay_forwards_task_depth_without_leaking_secrets(self):
+        key_cmd = self.fake_dir / "relay-key"
+        key_cmd.write_text("#!/bin/sh\nprintf 'synthetic-key'\n")
+        key_cmd.chmod(0o755)
+        res = self.task("start", "relay", "relay-depth", self.brief(),
+                        "--model", "relay-sonnet", "--pinned", "--cwd", str(self.work),
+                        RELAY_BASE_URL="https://relay.invalid",
+                        TASK_RELAY_KEY_CMD=str(key_cmd),
+                        ANTHROPIC_API_KEY="parent-secret-key")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        env_names = set((Path(self.env["HOME"]) / ".relay-fake" / "envnames.1").read_text().splitlines())
+        self.assertIn("TASK_DEPTH", env_names)
+        self.assertNotIn("ANTHROPIC_API_KEY", env_names)
+        self.assertNotIn("TASK_STATE_DIR", env_names)
 
 
 if __name__ == "__main__":

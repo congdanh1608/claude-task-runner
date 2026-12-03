@@ -936,8 +936,8 @@ def build_argv(worker, model, dirpath, session, message, start, effort=None, wri
                 "-c", 'sandbox_mode="danger-full-access"', session, message]
     if worker == "opencode":
         if start:
-            return ["opencode", "run", "--format", "json", "-m", model, message]
-        return ["opencode", "run", "--format", "json", "-s", session, message]
+            return ["opencode", "run", "--standalone", "--format", "json", "-m", model, message]
+        return ["opencode", "run", "--standalone", "--format", "json", "-s", session, message]
     if worker == "perch":
         argv = ["run", message, "--json", "--model", model,
                 "--permission", "take_the_wheel" if write else "plan"]
@@ -1179,12 +1179,12 @@ def _salvage_files(root, baseline):
 
 def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_UNSET,
                cmd_stall=1800, out_offset=0, err_offset=0, watch_paths=(), worker=None, child_env=None,
-               on_first_output=None):
+               on_first_output=None, on_spawn=None):
     """Run argv in its own process group; return exit, timeout, stall or spawn."""
     if worker == "relay":
         env = {}
         for name, value in os.environ.items():
-            if name in ("PATH", "HOME", "LANG", "TMPDIR", "TERM") or name.startswith("LC_"):
+            if name in ("PATH", "HOME", "LANG", "TMPDIR", "TERM", "TASK_DEPTH") or name.startswith("LC_"):
                 env[name] = value
         env.setdefault("PATH", os.defpath)
         env.setdefault("HOME", os.path.expanduser("~"))
@@ -1208,6 +1208,8 @@ def run_worker(argv, cwd, out_path, err_path, timeout, stall, initial_snapshot=_
                                     start_new_session=True)
         except OSError as error:
             return "spawn", "%s: %s" % (argv[0], error.strerror or error.__class__.__name__)
+        if on_spawn:
+            on_spawn(proc.pid)
         reader_threads = []
         captured_size = [0]
         if worker == "relay":
@@ -1413,10 +1415,13 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
                                             "the machine lock for %ds" % wait})
         argv = build_argv(worker, reg["model"], work_dir(reg), reg.get("session"), message, start,
                           reg.get("effort"), bool(reg.get("worktree")), reg.get("alias"))
-        child_env = None
+        child_env = {"TASK_DEPTH": str(reg.get("depth", 1))}
+        if worker != "relay":
+            child_env["TASK_PARENT_ID"] = reg["id"]
+            child_env["TASK_PARENT_PID"] = str(os.getpid())
         repo_root = resolve_repo_root(work_dir(reg))
         if repo_root is not None:
-            child_env = {"TASK_REPO_ROOT": repo_root}
+            child_env["TASK_REPO_ROOT"] = repo_root
         if reg.get("alias") == CHATANYWHERE:
             key_cmd = os.environ.get("TASK_CHATANYWHERE_KEY_CMD")
             command = shlex.split(key_cmd) if key_cmd else ["security", "find-generic-password", "-s",
@@ -1455,11 +1460,16 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
         baseline = _worktree_snapshot(work_dir(reg))
         run["log_start"] = out_off
         save_reg(reg)
+        def _record_spawn(pid):
+            reg["worker_pid"] = pid
+            save_reg(reg)
+
         try:
             kind, detail = run_worker(argv, work_dir(reg), out_path, err_path, timeout, stall, baseline,
                                       cmd_stall, out_off, err_off, reg.get("watch_paths", []), worker, child_env,
                                       on_first_output=lambda seen: record_first_output(reg, run,
-                                                                                      seen - run_started))
+                                                                                      seen - run_started),
+                                      on_spawn=_record_spawn)
         except Interrupted as error:
             return finish(reg, "FAIL", {"state": "FAIL", "answer": "interrupted (%s); worker killed" % error})
         raw = read_from(out_path, out_off)
@@ -1567,14 +1577,17 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
 
 def finish(reg, state, report):
     runs = reg.get("runs") or []
-    if runs and runs[-1].get("finished") is None:
-        run = runs[-1]
-        run["finished"] = precise_now()
-        if run.get("log_start") is not None:
-            run["log_end"] = file_size(reg.get("raw_log", ""))
+    if runs:
+        if runs[-1].get("finished") is None:
+            run = runs[-1]
+            run["finished"] = precise_now()
+            if run.get("log_start") is not None:
+                run["log_end"] = file_size(reg.get("raw_log", ""))
+        runs[-1]["report"] = dict(report)
     reg["state"] = state
     reg["report"] = report
     reg.pop("pid", None)
+    reg.pop("worker_pid", None)
     if state == "QUOTA":
         mark_quota_blocked(reg.get("alias"))
     sanitized = redact_object(reg)
@@ -1642,12 +1655,12 @@ def resolve_repo_root(cwd):
     try:
         probe = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
         if probe.returncode == 0 and probe.stdout.strip():
-            common = os.path.abspath(os.path.join(cwd, probe.stdout.strip())).rstrip(os.sep)
+            common = os.path.realpath(os.path.join(cwd, probe.stdout.strip())).rstrip(os.sep)
             if os.path.basename(common) == ".git":
                 return os.path.dirname(common)
         top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
         if top.returncode == 0 and top.stdout.strip():
-            return os.path.abspath(top.stdout.strip())
+            return os.path.realpath(top.stdout.strip())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return None
@@ -1726,11 +1739,22 @@ def cmd_start(args):
         alias = ROWS[row][0]
     if alias not in ROWS[row] and alias not in OWNER_ONLY:
         raise UsageError("worker/model does not belong to row " + row)
+    parent_id = None
+    parent_pid = None
     if depth == 1:
         if row not in L2_ALLOWED_ROWS:
             raise UsageError("row %s is not allowed at depth 1" % row)
         if alias in OWNER_ONLY:
             raise UsageError("model %s is owner-only and not allowed at depth 1" % alias)
+        parent_id = os.environ.get("TASK_PARENT_ID", "").strip()
+        if not parent_id:
+            raise UsageError("TASK_PARENT_ID is required at depth 1")
+        parent_reg = load_reg(parent_id)
+        if args.write and parent_reg.get("worktree") is None:
+            raise UsageError("read-only L1 cannot start --write L2 tasks")
+        raw_ppid = os.environ.get("TASK_PARENT_PID", "").strip()
+        if raw_ppid.isdigit():
+            parent_pid = int(raw_ppid)
     if worker and worker != MODELS[alias][0]:
         raise UsageError("worker/model mismatch")
     if args.pinned and not (worker and explicit_model):
@@ -1781,10 +1805,6 @@ def cmd_start(args):
     cwd = os.path.abspath(args.cwd or os.getcwd())
     if not os.path.isdir(cwd):
         raise UsageError("cwd is not a directory: " + cwd)
-    if depth == 1 and args.write:
-        parent_reg = load_reg(os.environ.get("TASK_PARENT_ID", ""))
-        if parent_reg.get("worktree") is None:
-            raise UsageError("read-only L1 cannot start --write L2 tasks")
     worktree = make_worktree(cwd, task_id) if args.write else None
     watch_paths = resolve_watch_paths(args.watch, worktree or cwd)
     prompt = brief + ("" if brief.endswith("\n") else "\n") + "\n" + CONTRACT_FOOTER
@@ -1793,6 +1813,9 @@ def cmd_start(args):
     reg = {
         "id": task_id, "worker": worker, "model": model, "alias": chosen, "row": row, "effort": args.effort,
         "fallback": fallback,
+        "depth": depth + 1, "parent_id": parent_id, "parent_pid": parent_pid,
+        "brief_path": os.path.abspath(brief_path), "session_log_start": 0,
+        "prior_sessions": [], "compaction_warned": False,
         "cwd": cwd, "worktree": worktree, "session": None, "state": "RUNNING", "replies": 0,
         "raw_log": os.path.join(log_dir(), task_id + ".log"), "report": {},
         "timeout": timeout, "watch_paths": watch_paths, "cmd_stall": args.cmd_stall,
@@ -1833,9 +1856,16 @@ def twin_hop(reg, pinned, prompt, args):
 
 
 def cmd_reply(args):
-    if caller_depth() >= 2:
+    depth = caller_depth()
+    if depth >= 2:
         raise UsageError("max task depth (2) reached: L2 workers cannot reply to tasks")
     reg = refresh(load_reg(args.id))
+    if depth == 1:
+        if reg.get("parent_id") != os.environ.get("TASK_PARENT_ID"):
+            raise UsageError("depth 1 worker cannot reply to unrelated task %s" % args.id)
+        raw_ppid = os.environ.get("TASK_PARENT_PID", "").strip()
+        if raw_ppid.isdigit():
+            reg["parent_pid"] = int(raw_ppid)
     if reg["state"] == "RUNNING":
         raise UsageError("task %s is still running" % args.id)
     if reg.get("replies", 0) >= MAX_REPLIES:
