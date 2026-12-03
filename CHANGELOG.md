@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.38.0
+- Add two-level coordinator workers with bounded fan-out, task wait and kill, and adapter-aware context compaction.
+
 ## 2.37.1
 - Faster release gate: parallel test runner scripts/run-tests.py (stdlib) and faster watchdog tests; full suite 130 s → about 15 s, same 328 tests.
 
