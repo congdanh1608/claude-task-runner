@@ -2,6 +2,44 @@
 
 Resumable worker tasks for Claude Code: a brain session delegates coding, research, review, and mechanical chores to worker CLIs (`codex`, `opencode`, `agy` for Gemini) through a unified `task` command, with watchdog supervision, session resume, and automatic fallback.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    Main["🧠 Main Session (Claude · depth 0)"]
+    L1["🧭 L1 Coordinator (--row coordinate · depth 1 · Neon high → Sol high)"]
+    L2S["🔎 L2 Search / Inventory (depth 2 · Luna low → DeepSeek → Hydrogen low)"]
+    L2C["🛠️ L2 Code / Deep (depth 2 · --write · Hydrogen → Luna → DeepSeek)"]
+    L2R["🧪 L2 Review (--row review --review-of · Neon medium → Sol medium → Luna → DeepSeek, distinct from implementer)"]
+    Wait["⏳ task wait l2-ids (blocks until wave finishes · max 4 concurrent)"]
+    Gate["🛑 Depth Limit (TASK_DEPTH >= 2 · L3 task start blocked → exit 2)"]
+
+    Main -->|"1 brief (--row coordinate --write)"| L1
+    L1 -->|"--row search / inventory --detach"| L2S
+    L1 -->|"--row code / deep --write --detach"| L2C
+    L1 -->|"--row review --review-of impl-id"| L2R
+    L2S --> Wait
+    L2C --> Wait
+    L2R --> Wait
+    Wait -->|"merge + affected tests"| L1
+    L1 -->|"report (.progress/reports/l1-id.md) + 1 summary"| Main
+    L2C -.->|"spawning child"| Gate
+
+    classDef main fill:#4338ca,stroke:#312e81,color:#ffffff,stroke-width:2px
+    classDef coord fill:#0f766e,stroke:#115e59,color:#ffffff,stroke-width:2px
+    classDef worker fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff,stroke-width:1.5px
+    classDef review fill:#7c3aed,stroke:#5b21b6,color:#ffffff,stroke-width:1.5px
+    classDef sync fill:#b45309,stroke:#78350f,color:#ffffff,stroke-width:1.5px
+    classDef blocked fill:#be123c,stroke:#881337,color:#ffffff,stroke-width:2px,stroke-dasharray: 5 3
+
+    class Main main
+    class L1 coord
+    class L2S,L2C worker
+    class L2R review
+    class Wait sync
+    class Gate blocked
+```
+
 ## Requirements
 
 - Python 3.9+
@@ -92,6 +130,8 @@ command -v task
 | `task test <worker> [--resume]` | Smoke-test a worker (and optionally session resume) |
 | `task start <id> <brief> --row <row>` | Start a task in the foreground and wait for its status report |
 | `task reply <id> <message>` | Send a follow-up message to a `NEED-INPUT` session |
+| `task wait <id...>` | Wait for one or more detached tasks to finish |
+| `task kill <id...>` | Terminate running detached tasks and their active children |
 | `task status <id>` | Print a task's current state, report, timing, and raw log path |
 | `task list` | List all recorded tasks and their states |
 | `task quota [--md]` | Show quota signals and limits for all configured workers |
@@ -113,9 +153,10 @@ Integrations with external tools or plugins (such as custom statuslines, progres
 
 ## State and Logs
 
-- Task registries and resumable session states: `~/.claude/state/tasks`
+- Task registries, coordinator tree sidecars (`<id>.tree`), and resumable session states: `~/.claude/state/tasks`
 - Worker output and raw execution logs: `~/.claude/logs/task-runner`
 - Worker switch configuration: `~/.claude/state/task-workers.json`
+- Isolated Perch settings: `~/.claude/state/perch-settings`
 
 ## Relay
 

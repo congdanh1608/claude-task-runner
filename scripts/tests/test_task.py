@@ -3451,6 +3451,43 @@ class CoordinatorRoutingTests(RunnerCase):
         self.assertEqual(0, asc.returncode, asc.stdout + asc.stderr)
         self.assertIsNone(self.reg("l2-asc")["parent_pid"])
 
+    def test_readme_mermaid_diagram_lint(self):
+        import re
+
+        readme_path = Path(__file__).resolve().parents[2] / "README.md"
+        text = readme_path.read_text(encoding="utf-8")
+
+        arch_idx = text.find("\n## Architecture\n")
+        req_idx = text.find("\n## Requirements\n")
+        self.assertGreater(arch_idx, 0, "README.md must contain ## Architecture")
+        self.assertGreater(req_idx, arch_idx, "## Architecture must appear before ## Requirements")
+
+        m = re.search(r"```mermaid\n(.*?)```", text[arch_idx:req_idx], re.DOTALL)
+        self.assertIsNotNone(m, "README.md ## Architecture must contain a ```mermaid block")
+        mermaid = m.group(1)
+        self.assertRegex(mermaid.lstrip(), r"^flowchart (TD|LR)\b")
+
+        for html_tag in ("<br", "<b", "<i", "<span", "<div"):
+            self.assertNotIn(html_tag, mermaid.lower(), f"raw HTML tag {html_tag!r} not allowed in Mermaid")
+
+        class_defs = re.findall(r"^\s*classDef\s+\S+.*$", mermaid, re.MULTILINE)
+        self.assertEqual(6, len(class_defs), f"expected 6 classDef lines, got {len(class_defs)}")
+        for line in class_defs:
+            self.assertIn("color:#ffffff", line, f"missing color:#ffffff in {line!r}")
+
+        for emoji in ("🧠", "🧭", "🔎", "🛠️", "🧪", "⏳", "🛑"):
+            self.assertIn(emoji, mermaid)
+
+        self.assertIn("Neon medium → Sol medium → Luna → DeepSeek, distinct from implementer", mermaid)
+        for label in ("--row coordinate", "task wait", "TASK_DEPTH >= 2", ".progress/reports/"):
+            self.assertIn(label, mermaid)
+
+        quick_idx = text.find("\n## Quick command reference\n")
+        self.assertGreater(quick_idx, 0)
+        quick_section = text[quick_idx:]
+        self.assertIn("task wait", quick_section)
+        self.assertIn("task kill", quick_section)
+
 
 class CoordinatorLifecycleTests(RunnerCase, _FakeClockMixin):
     def _init_git_repo(self, name="repo"):
