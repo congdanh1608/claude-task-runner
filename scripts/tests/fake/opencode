@@ -1,3 +1,5 @@
 #!/bin/bash
 . "$(dirname "$0")/_common.sh"
+k=$(ls "$FAKE_DIR"/opencode_config.* 2>/dev/null | wc -l | tr -d ' ')
+printf '%s' "${OPENCODE_CONFIG_CONTENT:-}" > "$FAKE_DIR/opencode_config.$((k + 1))"
 fake_main opencode "$@"

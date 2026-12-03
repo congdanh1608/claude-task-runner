@@ -13,6 +13,7 @@ n=$((n + 1))
 printf '%s\0' "$@" > "$FAKE_DIR/argv.$n"
 pwd > "$FAKE_DIR/cwd.$n"
 printf '%s' "${TASK_RUNNER_ROLE:-}" > "$FAKE_DIR/role.$n"
+printf '%s' "${PERCH_CLI_SETTINGS_DIR:-}" > "$FAKE_DIR/perch_settings_dir.$n"
 
 mode="${FAKE_MODE:-ok}"
 prompt="${2:-}"

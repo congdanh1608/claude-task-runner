@@ -1,10 +1,12 @@
 import contextlib
+import datetime
 import fcntl
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -457,7 +459,8 @@ class ResolveTests(RunnerCase):
                               ("mechanical", "gemini - hydrogen-low"),
                               ("code", "gemini - hydrogen"),
                               ("review", "gemini - neon-medium"),
-                              ("cross", "gemini - carbon")):
+                              ("cross", "gemini - carbon"),
+                              ("coordinate", "gemini - neon")):
             with self.subTest(row=row):
                 result = self.task("resolve", row)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -872,7 +875,7 @@ class WorkerSwitchTests(RunnerCase):
         self.assertFalse(saved["luna"])
 
 
-class StartTests(RunnerCase):
+class _FakeClockMixin:
     @contextlib.contextmanager
     def _fake_clock(self, task, step=0.5, real_wait_cap=0.02, ready=None, ready_timeout=5.0):
         clock = [0.0]
@@ -953,6 +956,8 @@ class StartTests(RunnerCase):
             code = task.main(argv)
         return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
 
+
+class StartTests(RunnerCase, _FakeClockMixin):
     def test_codex_done_session_and_report(self):
         res = self.start("codex", "t1")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -1520,12 +1525,12 @@ class AdapterTests(RunnerCase):
     def test_opencode_start_and_reply(self):
         self.assertEqual(self.start("opencode", "o1").returncode, 0)
         argv = self.argv()
-        self.assertEqual(argv[:4], ["run", "--format", "json", "-m"])
-        self.assertEqual(argv[4], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(argv[:5], ["run", "--standalone", "--format", "json", "-m"])
+        self.assertEqual(argv[5], "opencode-go/deepseek-v4.1-flash")
         self.assertEqual(self.reg("o1")["session"], "SESSION-opencode-1")
         self.assertEqual(self.reg("o1")["state"], "DONE")
         self.assertEqual(self.task("reply", "o1", "more").returncode, 0)
-        self.assertEqual(self.argv(2), ["run", "--format", "json", "-s", "SESSION-opencode-1",
+        self.assertEqual(self.argv(2), ["run", "--standalone", "--format", "json", "-s", "SESSION-opencode-1",
                                         "more\n\n" + load_module().CONTRACT_FOOTER])
 
     def test_gemini_start_and_reply(self):
@@ -1672,7 +1677,8 @@ class DeepseekTwinTests(RunnerCase):
         res = self.start("opencode", "free-pin", "--model", self.FREE, "--pinned")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.reg("free-pin")["row"], "mechanical")
-        self.assertEqual(self.argv()[4], self.FREE)
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("-m") + 1], self.FREE)
 
     def hop(self, tid, mode, *args):
         self.task("on", "deepseek-free")
@@ -1687,8 +1693,9 @@ class DeepseekTwinTests(RunnerCase):
         reg = self.reg("hop-fp")
         self.assertEqual((reg["alias"], reg["model"], reg["state"]), ("deepseek", self.PAID, "DONE"))
         self.assertEqual(reg["fallback"], {"from": "deepseek-free", "to": "deepseek", "reason": "quota"})
-        self.assertEqual(self.argv(1)[4], self.FREE)
-        self.assertEqual(self.argv(2)[4], self.PAID)
+        argv1, argv2 = self.argv(1), self.argv(2)
+        self.assertEqual(argv1[argv1.index("-m") + 1], self.FREE)
+        self.assertEqual(argv2[argv2.index("-m") + 1], self.PAID)
         self.assertEqual(len(reg["runs"]), 2)
 
     def test_paid_quota_never_hops_to_free(self):
@@ -1820,7 +1827,7 @@ class RelayWorkerTests(RunnerCase):
         self.assertNotIn("ANTHROPIC_API_KEY", env_names)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env_names)
         self.assertNotIn("TASK_STATE_DIR", env_names)
-        allowed_env = {"PATH", "HOME", "LANG", "TMPDIR", "TERM", "PWD", "SHLVL", "_",
+        allowed_env = {"PATH", "HOME", "LANG", "TMPDIR", "TERM", "PWD", "SHLVL", "_", "TASK_DEPTH",
                        "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"}
         self.assertTrue(all(name in allowed_env or name.startswith("LC_") for name in env_names))
         config = Path(self.env["HOME"]) / ".claude/state/relay-config"
@@ -2241,7 +2248,8 @@ class PerchWorkerTests(RunnerCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("FALLBACK: hydrogen-low off -> deepseek", res.stdout)
         self.assertEqual(self.reg("row")["alias"], "deepseek")
-        self.assertEqual(self.argv()[4], self.PAID)
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("-m") + 1], self.PAID)
         self.switches("perch-deepseek")
         self.assertEqual(self.task("resolve", "mechanical").stdout, "opencode - deepseek\n")
         self.task("on", "perch-deepseek")
@@ -2363,7 +2371,8 @@ class PerchWorkerTests(RunnerCase):
         reg = self.reg("free-off")
         self.assertEqual((reg["alias"], reg["worker"], reg["model"]),
                          ("deepseek", "opencode", self.PAID))
-        self.assertEqual(self.argv()[4], self.PAID)
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("-m") + 1], self.PAID)
 
     def test_perch_limit_only_uses_structured_failure_signals(self):
         mod = load_module()
@@ -2452,7 +2461,7 @@ class ChatAnywhereWorkerTests(RunnerCase):
         argv = self.argv(1)
         joined = " ".join(argv)
         self.assertNotIn(self.KEY, joined)
-        self.assertIn("model_auto_compact_token_limit=250000", argv)
+        self.assertIn("model_auto_compact_token_limit=217600", argv)
         self.assertIn("model_context_window=272000", argv)
         self.assertIn('model_provider="chatanywhere"', argv)
         self.assertIn('model_providers.chatanywhere.base_url="https://api.chatanywhere.org/v1"', argv)
@@ -2595,6 +2604,1373 @@ class OptionalScriptTests(RunnerCase):
         result = self.task("clean", "sessions")
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("Nothing to clean", result.stdout)
+
+
+class CoordinatorRoutingTests(RunnerCase):
+    def _switch(self, name, enabled):
+        mod = load_module()
+        with mock.patch.dict(os.environ, {"TASK_STATE_DIR": str(self.state)}):
+            mod.switch_file_update(name, enabled)
+
+    def test_coordinate_row_routing_and_row_of_alias_unchanged(self):
+        mod = load_module()
+        self.assertEqual("escalate", mod.ROW_OF_ALIAS["neon"])
+        self.assertEqual(["neon", "sol"], mod.ROWS["coordinate"])
+        self.assertEqual("high", mod.ROW_EFFORT["coordinate"])
+
+        res = self.task("resolve", "coordinate")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual("gemini - neon\n", res.stdout)
+
+        self._switch("neon", False)
+        res = self.task("resolve", "coordinate")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual("codex - sol\n", res.stdout)
+
+        self._switch("neon", True)
+        self._switch("gemini", False)
+        start_res = self.task("start", "coord-sol", self.brief(), "--row", "coordinate",
+                              "--cwd", str(self.work))
+        self.assertEqual(0, start_res.returncode, start_res.stdout + start_res.stderr)
+        self.assertEqual("sol", self.reg("coord-sol")["alias"])
+        self.assertEqual("high", self.reg("coord-sol")["effort"])
+
+        self._switch("codex", False)
+        blocked_res = self.task("start", "coord-blocked", self.brief(), "--row", "coordinate",
+                                "--cwd", str(self.work))
+        self.assertEqual(2, blocked_res.returncode)
+        self.assertIn("BLOCKED:", blocked_res.stdout)
+
+    def test_coordinate_pinned_carbon_high_succeeds_at_depth0(self):
+        res = self.task("start", "gemini", "coord-carbon", self.brief(), "--model", "carbon-high",
+                        "--row", "coordinate", "--pinned", "--cwd", str(self.work))
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        reg = self.reg("coord-carbon")
+        self.assertEqual("carbon-high", reg["alias"])
+        self.assertEqual("coordinate", reg["row"])
+
+    def test_coordinate_default_timeout_and_override(self):
+        res1 = self.task("start", "coord-t1", self.brief(), "--row", "coordinate", "--cwd", str(self.work))
+        self.assertEqual(0, res1.returncode, res1.stdout + res1.stderr)
+        self.assertEqual(3600, self.reg("coord-t1")["timeout"])
+
+        res2 = self.task("start", "coord-t2", self.brief(), "--row", "coordinate", "--timeout", "900",
+                         "--cwd", str(self.work))
+        self.assertEqual(0, res2.returncode, res2.stdout + res2.stderr)
+        self.assertEqual(900, self.reg("coord-t2")["timeout"])
+
+        res3 = self.task("start", "code-t1", self.brief(), "--row", "code", "--cwd", str(self.work))
+        self.assertEqual(0, res3.returncode, res3.stdout + res3.stderr)
+        self.assertEqual(1800, self.reg("code-t1")["timeout"])
+
+    def test_test_aliases_includes_new_models(self):
+        mod = load_module()
+        for alias in ("deepseek", "neon", "neon-medium", "carbon-high", "hydrogen-high"):
+            self.assertIn(alias, mod.TEST_ALIASES)
+
+    def test_caller_depth_and_switch_guards(self):
+        mod = load_module()
+        for bad in ("abc", "-1", ""):
+            with mock.patch.dict(os.environ, {"TASK_DEPTH": bad}):
+                with self.assertRaises(mod.UsageError):
+                    mod.caller_depth()
+            res = self.task("start", "bad-depth", self.brief(), "--row", "code",
+                            "--cwd", str(self.work), TASK_DEPTH=bad)
+            self.assertEqual(2, res.returncode)
+
+        self.write_reg("existing-task", state="DONE", session="SID-1")
+        for cmd in (("start", "d2-start", self.brief(), "--row", "code", "--cwd", str(self.work)),
+                    ("reply", "existing-task", "more"),
+                    ("on", "luna"),
+                    ("off", "luna")):
+            res = self.task(*cmd, TASK_DEPTH="2")
+            self.assertEqual(2, res.returncode, cmd)
+
+        for cmd in (("on", "luna"), ("off", "luna")):
+            res = self.task(*cmd, TASK_DEPTH="1")
+            self.assertEqual(2, res.returncode, cmd)
+
+    def test_l2_allowed_rows_and_owner_only_guards(self):
+        mod = load_module()
+        self.assertEqual(frozenset({"search", "inventory", "mechanical", "code", "deep", "review"}),
+                         mod.L2_ALLOWED_ROWS)
+        self.write_reg("l1-parent", state="RUNNING")
+        for row in sorted(mod.L2_ALLOWED_ROWS):
+            res = self.task("start", "l2-" + row, self.brief(), "--row", row,
+                            "--cwd", str(self.work), TASK_DEPTH="1", TASK_PARENT_ID="l1-parent")
+            self.assertEqual(0, res.returncode, (row, res.stdout + res.stderr))
+
+        for bad_row in ("critical", "cross", "hard", "coordinate", "escalate"):
+            res = self.task("start", "l2-bad-" + bad_row, self.brief(), "--row", bad_row,
+                            "--cwd", str(self.work), TASK_DEPTH="1")
+            self.assertEqual(2, res.returncode, bad_row)
+
+        for owner_alias in mod.OWNER_ONLY:
+            worker, _ = mod.MODELS[owner_alias]
+            res = self.task("start", worker, "l2-own-" + owner_alias, self.brief(),
+                            "--model", owner_alias, "--row", "code", "--pinned",
+                            "--cwd", str(self.work), TASK_DEPTH="1")
+            self.assertEqual(2, res.returncode, owner_alias)
+
+    def test_review_of_validation_and_pinned_same_family_rejected(self):
+        mod = load_module()
+        self.assertEqual("anthropic/claude-sonnet-4-5",
+                         mod.model_family("anthropic/claude-sonnet-4-5-high"))
+        self.write_reg("impl-neon", worker="gemini", model="gemini-4-neon-high", alias="neon")
+
+        res_non_review = self.task("start", "rev-bad-row", self.brief(), "--row", "code",
+                                   "--review-of", "impl-neon", "--cwd", str(self.work))
+        self.assertEqual(2, res_non_review.returncode)
+
+        res_missing = self.task("start", "rev-missing", self.brief(), "--row", "review",
+                                "--review-of", "does-not-exist", "--cwd", str(self.work))
+        self.assertEqual(2, res_missing.returncode)
+
+        res_pinned = self.task("start", "gemini", "rev-pinned", self.brief(), "--model", "neon-medium",
+                               "--row", "review", "--pinned", "--review-of", "impl-neon",
+                               "--cwd", str(self.work))
+        self.assertEqual(2, res_pinned.returncode)
+
+    def test_review_of_routing_fallbacks_and_cross_hint(self):
+        self.write_reg("impl-h", worker="gemini", model="gemini-4-hydrogen-medium", alias="hydrogen")
+        self.write_reg("impl-l", worker="codex", model="gpt-6-luna", alias="luna")
+        self.write_reg("impl-ca", worker="codex", model="gpt-6-luna", alias="chatanywhere")
+        self.write_reg("impl-ds", worker="opencode", model="opencode-go/deepseek-v4.1-flash", alias="deepseek")
+        self.write_reg("impl-n", worker="gemini", model="gemini-4-neon-high", alias="neon")
+
+        res_h = self.task("start", "rev-h", self.brief(), "--row", "review",
+                          "--review-of", "impl-h", "--cwd", str(self.work))
+        self.assertEqual(0, res_h.returncode, res_h.stdout + res_h.stderr)
+        self.assertEqual("neon-medium", self.reg("rev-h")["alias"])
+
+        self._switch("neon-medium", False)
+        self._switch("sol", False)
+        res_ca = self.task("start", "rev-ca", self.brief(), "--row", "review",
+                           "--review-of", "impl-ca", "--cwd", str(self.work))
+        self.assertEqual(0, res_ca.returncode, res_ca.stdout + res_ca.stderr)
+        self.assertEqual("deepseek", self.reg("rev-ca")["alias"])
+        self.assertIn("FALLBACK:", res_ca.stdout)
+
+        self._switch("neon-medium", True)
+        self._switch("sol", True)
+        self._switch("gemini", False)
+        res_l = self.task("start", "rev-l", self.brief(), "--row", "review",
+                          "--review-of", "impl-l", "--cwd", str(self.work))
+        self.assertEqual(0, res_l.returncode, res_l.stdout + res_l.stderr)
+        self.assertEqual("sol", self.reg("rev-l")["alias"])
+
+        self._switch("codex", False)
+        res_ds = self.task("start", "rev-ds", self.brief(), "--row", "review",
+                           "--review-of", "impl-ds", "--cwd", str(self.work))
+        self.assertEqual(2, res_ds.returncode)
+        self.assertIn("BLOCKED:", res_ds.stdout)
+
+        self._switch("gemini", True)
+        self._switch("codex", True)
+        res_cross = self.task("start", "rev-cross", self.brief(), "--row", "cross",
+                              "--review-of", "impl-n", "--cwd", str(self.work))
+        self.assertEqual(0, res_cross.returncode, res_cross.stdout + res_cross.stderr)
+        self.assertEqual("carbon", self.reg("rev-cross")["alias"])
+
+        res_hint = self.task("start", "rev-hint", self.brief(), "--row", "review",
+                             "--review-of", "impl-n", "--cwd", str(self.work))
+        self.assertEqual(0, res_hint.returncode, res_hint.stdout + res_hint.stderr)
+        self.assertEqual("sol", self.reg("rev-hint")["alias"])
+        self.assertIn("FALLBACK: neon-medium same-family-as-impl-n -> sol", res_hint.stdout)
+        self.assertNotIn("HINT:", res_hint.stdout)
+        self.assertIn("HINT: use --row cross for Neon-authored work", res_hint.stderr)
+
+    def test_resolve_review_of_matches_start(self):
+        self.write_reg("impl-n", worker="gemini", model="gemini-4-neon-high", alias="neon")
+        res_cross = self.task("resolve", "cross", "--review-of", "impl-n")
+        self.assertEqual(0, res_cross.returncode, res_cross.stdout + res_cross.stderr)
+        self.assertEqual("gemini - carbon\n", res_cross.stdout)
+        self.assertEqual("", res_cross.stderr)
+
+        res_rev = self.task("resolve", "review", "--review-of", "impl-n")
+        self.assertEqual(0, res_rev.returncode, res_rev.stdout + res_rev.stderr)
+        self.assertEqual("codex - sol\n", res_rev.stdout)
+        self.assertIn("HINT: use --row cross for Neon-authored work", res_rev.stderr)
+
+        res_bad = self.task("resolve", "code", "--review-of", "impl-n")
+        self.assertEqual(2, res_bad.returncode)
+
+    def _init_git_repo(self, name="repo"):
+        repo = Path(self.tmp.name) / name
+        repo.mkdir()
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "none"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "f").write_text("base\n")
+        subprocess.run(["git", "-C", str(repo), "add", "f"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        return repo
+
+    def test_l2_worktree_from_l1_worktree_is_flat_sibling_branched_from_l1_head(self):
+        repo = self._init_git_repo("wt-repo")
+        res_l1 = self.task("start", "l1", self.brief(), "--row", "coordinate",
+                           "--cwd", str(repo), "--write")
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        l1_wt = repo / ".worktrees" / "l1"
+        self.assertTrue(l1_wt.is_dir())
+        (l1_wt / "l1-file.txt").write_text("l1 commit\n")
+        subprocess.run(["git", "-C", str(l1_wt), "add", "l1-file.txt"], check=True)
+        subprocess.run(["git", "-C", str(l1_wt), "commit", "-m", "l1 work"], check=True, capture_output=True)
+        l1_head = subprocess.run(["git", "-C", str(l1_wt), "rev-parse", "HEAD"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+
+        res_l2 = self.task("start", "l2", self.brief(), "--row", "code",
+                           "--cwd", str(l1_wt), "--write",
+                           TASK_DEPTH="1", TASK_PARENT_ID="l1")
+        self.assertEqual(0, res_l2.returncode, res_l2.stdout + res_l2.stderr)
+        l2_wt = repo / ".worktrees" / "l2"
+        self.assertEqual(l2_wt.resolve(), Path(self.reg("l2")["worktree"]).resolve())
+        self.assertFalse((l1_wt / ".worktrees").exists())
+        self.assertTrue((l2_wt / "l1-file.txt").is_file())
+        l2_head = subprocess.run(["git", "-C", str(l2_wt), "rev-parse", "HEAD"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(l1_head, l2_head)
+        l1_status = subprocess.run(["git", "-C", str(l1_wt), "status", "--porcelain"],
+                                   check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual("", l1_status)
+
+    def test_task_repo_root_exported_to_worker_env(self):
+        repo = self._init_git_repo("env-repo")
+        res_l1 = self.task("start", "l1-env", self.brief(), "--row", "coordinate",
+                           "--cwd", str(repo), "--write")
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        l1_wt = repo / ".worktrees" / "l1-env"
+        res_l2 = self.task("start", "l2-env", self.brief(), "--row", "search",
+                           "--cwd", str(l1_wt), TASK_DEPTH="1", TASK_PARENT_ID="l1-env")
+        self.assertEqual(0, res_l2.returncode, res_l2.stdout + res_l2.stderr)
+        self.assertEqual(repo.resolve(), Path((self.fake_dir / "repo_root.2").read_text().strip()).resolve())
+
+    def test_worktree_snapshot_and_salvage_ignore_worktrees_task_and_progress(self):
+        mod = load_module()
+        repo = self._init_git_repo("snap-repo")
+        baseline = mod._worktree_snapshot(str(repo))
+        for d in (".worktrees", ".task", ".progress"):
+            (repo / d).mkdir()
+            (repo / d / "ignored.txt").write_text("x\n")
+        (repo / "real-change.txt").write_text("y\n")
+        after = mod._worktree_snapshot(str(repo))
+        self.assertIn("real-change.txt", after)
+        for d in (".worktrees", ".task", ".progress"):
+            self.assertNotIn("%s/ignored.txt" % d, after)
+        rows, truncated = mod._salvage_files(str(repo), baseline)
+        self.assertFalse(truncated)
+        joined = "\n".join(rows)
+        self.assertIn("real-change.txt", joined)
+        for d in (".worktrees", ".task", ".progress"):
+            self.assertNotIn(d, joined)
+
+    def test_readonly_l1_cannot_spawn_write_l2(self):
+        repo = self._init_git_repo("ro-repo")
+        self.write_reg("l1-ro", worker="gemini", model="gemini-4-neon-high", alias="neon",
+                       worktree=None, state="RUNNING")
+        res = self.task("start", "l2-write", self.brief(), "--row", "code",
+                        "--cwd", str(repo), "--write",
+                        TASK_DEPTH="1", TASK_PARENT_ID="l1-ro")
+        self.assertEqual(2, res.returncode)
+        self.assertIn("read-only L1", res.stderr)
+        self.assertFalse((repo / ".worktrees" / "l2-write").exists())
+
+    def test_depth0_and_depth1_registry_fields_and_env(self):
+        brief = self.brief()
+        res_l1 = self.task("start", "l1-fields", brief, "--row", "coordinate", "--cwd", str(self.work))
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        reg_l1 = self.reg("l1-fields")
+        self.assertEqual(1, reg_l1["depth"])
+        self.assertIsNone(reg_l1["parent_id"])
+        self.assertEqual(os.path.abspath(brief), reg_l1["brief_path"])
+        self.assertEqual(0, reg_l1["session_log_start"])
+        self.assertEqual([], reg_l1["prior_sessions"])
+        self.assertFalse(reg_l1["compaction_warned"])
+        self.assertEqual("DONE", reg_l1["runs"][0]["report"]["state"])
+        self.assertNotIn("worker_pid", reg_l1)
+        self.assertEqual("1", (self.fake_dir / "depth.1").read_text().strip())
+        self.assertEqual("l1-fields", (self.fake_dir / "parent_id.1").read_text().strip())
+        self.assertTrue((self.fake_dir / "parent_pid.1").read_text().strip().isdigit())
+
+        res_l2 = self.task("start", "l2-fields", brief, "--row", "code", "--cwd", str(self.work),
+                           TASK_DEPTH="1", TASK_PARENT_ID="l1-fields", TASK_PARENT_PID="4242")
+        self.assertEqual(0, res_l2.returncode, res_l2.stdout + res_l2.stderr)
+        reg_l2 = self.reg("l2-fields")
+        self.assertEqual(2, reg_l2["depth"])
+        self.assertEqual("l1-fields", reg_l2["parent_id"])
+        self.assertEqual(4242, reg_l2["parent_pid"])
+        self.assertEqual("2", (self.fake_dir / "depth.2").read_text().strip())
+
+    def test_reply_preserves_depth_and_refreshes_parent_pid(self):
+        self.write_reg("l1-p", state="RUNNING")
+        res_s = self.task("start", "l2-rep", self.brief(), "--row", "code", "--cwd", str(self.work),
+                          TASK_DEPTH="1", TASK_PARENT_ID="l1-p", TASK_PARENT_PID="1111",
+                          FAKE_ANSWER="first turn")
+        self.assertEqual(0, res_s.returncode, res_s.stdout + res_s.stderr)
+        res_r = self.task("reply", "l2-rep", "second turn",
+                          TASK_DEPTH="1", TASK_PARENT_ID="l1-p", TASK_PARENT_PID="2222",
+                          FAKE_ANSWER="second turn answer")
+        self.assertEqual(0, res_r.returncode, res_r.stdout + res_r.stderr)
+        reg = self.reg("l2-rep")
+        self.assertEqual(2222, reg["parent_pid"])
+        self.assertEqual("2", (self.fake_dir / "depth.2").read_text().strip())
+        self.assertEqual("first turn", reg["runs"][0]["report"]["answer"])
+        self.assertEqual("second turn answer", reg["runs"][1]["report"]["answer"])
+
+    def test_depth1_cannot_reply_to_unrelated_task(self):
+        self.write_reg("other-l2", state="DONE", session="SID-1", parent_id="other-l1", depth=2)
+        res = self.task("reply", "other-l2", "nope", TASK_DEPTH="1", TASK_PARENT_ID="my-l1")
+        self.assertEqual(2, res.returncode)
+
+    def test_opencode_standalone_placed_after_run_on_start_and_reply(self):
+        res_s = self.start("opencode", "oc-sa")
+        self.assertEqual(0, res_s.returncode, res_s.stdout + res_s.stderr)
+        self.assertEqual(["run", "--standalone", "--format", "json", "-m",
+                          "opencode-go/deepseek-v4.1-flash"], self.argv(1)[:6])
+        res_r = self.task("reply", "oc-sa", "more")
+        self.assertEqual(0, res_r.returncode, res_r.stdout + res_r.stderr)
+        self.assertEqual(["run", "--standalone", "--format", "json", "-s",
+                          "SESSION-opencode-1"], self.argv(2)[:6])
+
+    def test_relay_forwards_task_depth_without_leaking_secrets(self):
+        key_cmd = self.fake_dir / "relay-key"
+        key_cmd.write_text("#!/bin/sh\nprintf 'synthetic-key'\n")
+        key_cmd.chmod(0o755)
+        res = self.task("start", "relay", "relay-depth", self.brief(),
+                        "--model", "relay-sonnet", "--pinned", "--cwd", str(self.work),
+                        RELAY_BASE_URL="https://relay.invalid",
+                        TASK_RELAY_KEY_CMD=str(key_cmd),
+                        ANTHROPIC_API_KEY="parent-secret-key")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        env_names = set((Path(self.env["HOME"]) / ".relay-fake" / "envnames.1").read_text().splitlines())
+        self.assertIn("TASK_DEPTH", env_names)
+        self.assertNotIn("ANTHROPIC_API_KEY", env_names)
+        self.assertNotIn("TASK_STATE_DIR", env_names)
+
+    def _run_mod(self, mod, argv, extra_env=None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = mod.main(argv)
+        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
+    def test_tree_turn_cap_blocks_with_terminal_quota_and_twin_hop_single_count(self):
+        mod = load_module()
+        self.assertEqual(4, mod.MAX_CONCURRENT_L2)
+        self.assertEqual(12, mod.MAX_TREE_TURNS)
+        self.assertEqual(20, mod.TREE_QUOTA_FLOOR_PCT)
+        self.assertEqual(15, mod.TREE_QUOTA_BUDGET_PCT)
+
+        res_l1 = self.task("start", "l1-cap", self.brief(), "--row", "coordinate", "--cwd", str(self.work))
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        tree_file = self.state / "l1-cap.tree"
+        self.assertTrue(tree_file.is_file())
+
+        with mock.patch.object(mod, "MAX_TREE_TURNS", 2):
+            r1 = self._run_mod(mod, ["start", "l2-c1", self.brief(), "--row", "code", "--cwd", str(self.work)],
+                               {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-cap"})
+            self.assertEqual(0, r1.returncode, r1.stdout + r1.stderr)
+            r2 = self._run_mod(mod, ["reply", "l2-c1", "turn 2"],
+                               {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-cap"})
+            self.assertEqual(0, r2.returncode, r2.stdout + r2.stderr)
+            self.assertEqual(2, json.loads(tree_file.read_text())["turns_used"])
+
+            r3 = self._run_mod(mod, ["start", "l2-c3", self.brief(), "--row", "code", "--cwd", str(self.work)],
+                               {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-cap"})
+            self.assertEqual(4, r3.returncode, r3.stdout + r3.stderr)
+            reg3 = self.reg("l2-c3")
+            self.assertEqual("QUOTA", reg3["state"])
+            self.assertEqual(2, reg3["depth"])
+            self.assertEqual("l1-cap", reg3["parent_id"])
+            self.assertEqual(2, json.loads(tree_file.read_text())["turns_used"])
+
+        # twin_hop must not double-count turns_used
+        self.write_reg("l1-twin", state="RUNNING")
+        fast_bin = Path(self.tmp.name) / "twin-bin"
+        fast_bin.mkdir(exist_ok=True)
+        oc = fast_bin / "opencode"
+        oc.write_text("#!/bin/sh\necho 'Error: 429 rate limit exceeded' >&2\nexit 1\n")
+        oc.chmod(0o755)
+        with mock.patch.object(mod, "TWINS", {"deepseek": "luna"}):
+            rt = self._run_mod(mod, ["start", "opencode", "l2-twin", self.brief(),
+                                     "--model", "deepseek", "--row", "mechanical", "--cwd", str(self.work)],
+                               {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-twin",
+                                "PATH": str(fast_bin) + os.pathsep + self.env["PATH"]})
+        self.assertEqual(0, rt.returncode, rt.stdout + rt.stderr)
+        self.assertEqual("luna", self.reg("l2-twin")["alias"])
+        self.assertEqual(1, json.loads((self.state / "l1-twin.tree").read_text())["turns_used"])
+
+    def test_tree_quota_cache_guard_floor_delta_reset_stale_and_deadline(self):
+        mod = load_module()
+        now_epoch = time.time()
+        future_local = datetime.datetime.fromtimestamp(now_epoch + 3600).strftime("%Y-%m-%d %H:%M")
+        past_epoch = int(now_epoch - 120)
+        future_epoch = int(now_epoch + 3600)
+
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        agy_cache = self.state.parent / "agy-quota.json"
+        codex_cache = self.state.parent / "codex-quota.json"
+
+        def write_agy(pct_5h, pct_weekly=80, reset_str=future_local, at_epoch=None):
+            agy_cache.write_text(json.dumps({
+                "at": now_epoch - 30 if at_epoch is None else at_epoch,
+                "rows": [
+                    ["Gemini", "agy", f"{pct_5h}%", "5h", reset_str, "on", "agy /quota"],
+                    ["Gemini", "agy", f"{pct_weekly}%", "weekly", "n/a", "on", "agy /quota"],
+                ],
+            }))
+
+        def write_codex(used_5h, used_weekly=10.0, reset_5h=future_epoch, reset_weekly=future_epoch, at_epoch=None):
+            codex_cache.write_text(json.dumps({
+                "at": now_epoch - 10 if at_epoch is None else at_epoch,
+                "limits": {
+                    "primary": {"used_percent": float(used_5h), "window_minutes": 300, "resets_at": reset_5h},
+                    "secondary": {"used_percent": float(used_weekly), "window_minutes": 10080, "resets_at": reset_weekly},
+                },
+            }))
+
+        write_agy(60, 80)
+        write_codex(30.0, 10.0)
+        res_l1 = self.task("start", "l1-q", self.brief(), "--row", "coordinate", "--cwd", str(self.work))
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        tree_file = self.state / "l1-q.tree"
+        tree_data = json.loads(tree_file.read_text())
+        self.assertEqual(60.0, tree_data["quota_baseline"]["gemini"]["5h"])
+        self.assertEqual(70.0, tree_data["quota_baseline"]["codex"]["5h"])
+
+        real_run = mod.subprocess.run
+        spawned_quota = []
+
+        def guarded_run(cmd, *args, **kwargs):
+            if any("/quota" in str(part) for part in cmd):
+                spawned_quota.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(mod.subprocess, "run", side_effect=guarded_run):
+            # 1) Gemini hits 20% floor -> skips gemini, picks luna (codex)
+            write_agy(20, 80)
+            r_floor = self._run_mod(mod, ["start", "l2-floor", self.brief(), "--row", "code", "--cwd", str(self.work)],
+                                    {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-q"})
+            self.assertEqual(0, r_floor.returncode, r_floor.stdout + r_floor.stderr)
+            self.assertEqual("luna", self.reg("l2-floor")["alias"])
+
+            # 2) Gemini hits 15% delta (60 -> 45) -> skips gemini, picks luna
+            write_agy(45, 80)
+            r_delta = self._run_mod(mod, ["start", "l2-delta", self.brief(), "--row", "code", "--cwd", str(self.work)],
+                                    {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-q"})
+            self.assertEqual(0, r_delta.returncode, r_delta.stdout + r_delta.stderr)
+            self.assertEqual("luna", self.reg("l2-delta")["alias"])
+
+            # 3) All enabled row candidates quota-blocked -> terminal QUOTA exit 4, worktree rolled back, turns_used unchanged
+            repo = self._init_git_repo("q-repo")
+            l1_reg = self.reg("l1-q")
+            l1_reg["worktree"] = str(repo)
+            (self.state / "l1-q.json").write_text(json.dumps(l1_reg))
+            write_codex(85.0, 10.0)  # 15% left <= 20% floor
+            self._switch("deepseek", False)
+            self._switch("chatanywhere", False)
+            turns_before = json.loads(tree_file.read_text())["turns_used"]
+            r_all = self._run_mod(mod, ["start", "l2-allq", self.brief(), "--row", "code", "--write",
+                                        "--cwd", str(repo)],
+                                  {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-q"})
+            self.assertEqual(4, r_all.returncode, r_all.stdout + r_all.stderr)
+            self.assertEqual("QUOTA", self.reg("l2-allq")["state"])
+            self.assertFalse((repo / ".worktrees" / "l2-allq").exists())
+            self.assertEqual(turns_before, json.loads(tree_file.read_text())["turns_used"])
+
+            # 4) Expired reset_epoch <= now resets Codex to 100% without false block
+            write_codex(95.0, 95.0, reset_5h=past_epoch, reset_weekly=past_epoch)
+            r_reset = self._run_mod(mod, ["start", "l2-reset", self.brief(), "--row", "code", "--cwd", str(self.work)],
+                                    {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-q"})
+            self.assertEqual(0, r_reset.returncode, r_reset.stdout + r_reset.stderr)
+            self.assertEqual("luna", self.reg("l2-reset")["alias"])
+
+            # 5) Stale 0% Codex reading aged >= 60s is ignored
+            write_codex(100.0, 10.0, reset_5h=future_epoch, at_epoch=now_epoch - 120)
+            r_stale = self._run_mod(mod, ["start", "l2-stale", self.brief(), "--row", "code", "--cwd", str(self.work)],
+                                    {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-q"})
+            self.assertEqual(0, r_stale.returncode, r_stale.stdout + r_stale.stderr)
+            self.assertEqual("luna", self.reg("l2-stale")["alias"])
+
+            # 6) l1_deadline clamps from l1_reg["runs"][-1] (not runs[0])
+            old_started = datetime.datetime.fromtimestamp(now_epoch - 5000, datetime.timezone.utc).isoformat()
+            recent_started = datetime.datetime.fromtimestamp(now_epoch - 10, datetime.timezone.utc).isoformat()
+            l1_reg = self.reg("l1-q")
+            l1_reg["runs"] = [
+                {"started": old_started, "timeout": 100},
+                {"started": recent_started, "timeout": 55},
+            ]
+            (self.state / "l1-q.json").write_text(json.dumps(l1_reg))
+            r_clamp = self._run_mod(mod, ["start", "l2-clamp", self.brief(), "--row", "code",
+                                          "--timeout", "1800", "--cwd", str(self.work)],
+                                    {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-q"})
+            self.assertEqual(0, r_clamp.returncode, r_clamp.stdout + r_clamp.stderr)
+            self.assertLessEqual(self.reg("l2-clamp")["timeout"], 45)
+            self.assertGreaterEqual(self.reg("l2-clamp")["timeout"], 1)
+
+        self.assertEqual([], spawned_quota)
+
+    def test_detach_and_wait_depth_guards_and_hidden_run_flag(self):
+        self.write_reg("d0-task", state="DONE", session="SID-1")
+        res_start = self.task("start", "d0-det", self.brief(), "--row", "code", "--detach", "--cwd", str(self.work))
+        self.assertEqual(2, res_start.returncode)
+        self.assertIn("TASK_DEPTH=1", res_start.stderr)
+        res_reply = self.task("reply", "d0-task", "more", "--detach")
+        self.assertEqual(2, res_reply.returncode)
+        self.assertIn("TASK_DEPTH=1", res_reply.stderr)
+        res_wait = self.task("wait", "d0-task", TASK_DEPTH="2")
+        self.assertEqual(2, res_wait.returncode)
+        self.assertIn("L2 workers cannot wait", res_wait.stderr)
+
+        for help_args in (("--help",), ("start", "--help"), ("reply", "--help"), ("bogus-cmd",)):
+            h = self.task(*help_args)
+            self.assertNotIn("--_run", h.stdout + h.stderr)
+
+    def test_foreground_depth1_start_and_reply_enforce_tree_lock_and_write_pid(self):
+        self.write_reg("l1-fg", state="RUNNING")
+        fast_bin = Path(self.tmp.name) / "fg-bin"
+        fast_bin.mkdir(exist_ok=True)
+        seen_pids = []
+        codex_bin = fast_bin / "codex"
+        codex_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "state_file = os.path.join(os.environ['TASK_STATE_DIR'], 'l2-fg.json')\n"
+            "reg = json.load(open(state_file))\n"
+            "open(os.path.join(os.environ['FAKE_DIR'], 'seen_pid.txt'), 'w').write(str(reg.get('pid')))\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'SID-FG'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', "
+            "'text': 'STATE: DONE\\nANSWER: ok\\nEVIDENCE: fg:1\\nMISSING:'}}))\n"
+        )
+        codex_bin.chmod(0o755)
+        env_extra = {"PATH": str(fast_bin) + os.pathsep + self.env["PATH"],
+                     "TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-fg"}
+        res_s = self.task("start", "l2-fg", self.brief(), "--row", "search", "--cwd", str(self.work), **env_extra)
+        self.assertEqual(0, res_s.returncode, res_s.stdout + res_s.stderr)
+        seen = (self.fake_dir / "seen_pid.txt").read_text().strip()
+        self.assertTrue(seen.isdigit() and int(seen) > 0)
+        tree_data = json.loads((self.state / "l1-fg.tree").read_text())
+        self.assertEqual(1, tree_data["turns_used"])
+
+        res_r = self.task("reply", "l2-fg", "turn 2", **env_extra)
+        self.assertEqual(0, res_r.returncode, res_r.stdout + res_r.stderr)
+        tree_data = json.loads((self.state / "l1-fg.tree").read_text())
+        self.assertEqual(2, tree_data["turns_used"])
+
+    def test_codex_compaction_limits_and_chatanywhere(self):
+        mod = load_module()
+        for alias, expected in (("luna", 250000), ("sol", 250000), ("chatanywhere", 217600)):
+            _, model = mod.MODELS[alias]
+            argv_start = mod.build_argv("codex", model, str(self.work), None, "hi", True, alias=alias)
+            argv_reply = mod.build_argv("codex", model, str(self.work), "SID", "more", False, alias=alias)
+            self.assertIn(f"model_auto_compact_token_limit={expected}", argv_start, alias)
+            self.assertIn(f"model_auto_compact_token_limit={expected}", argv_reply, alias)
+
+    def test_opencode_compaction_config_and_unknown_model_warning(self):
+        mod = load_module()
+        r_paid = self.start("opencode", "oc-paid")
+        self.assertEqual(0, r_paid.returncode, r_paid.stdout + r_paid.stderr)
+        cfg_paid = json.loads((self.fake_dir / "opencode_config.1").read_text())
+        self.assertEqual({"compaction": {"auto": True, "buffer": 750000, "keep": {"tokens": 15000}}}, cfg_paid)
+
+        self.task("on", "deepseek-free")
+        r_free = self.task("start", "opencode", "oc-free", self.brief(), "--model", "deepseek-free",
+                           "--pinned", "--cwd", str(self.work))
+        self.assertEqual(0, r_free.returncode, r_free.stdout + r_free.stderr)
+        cfg_free = json.loads((self.fake_dir / "opencode_config.2").read_text())
+        self.assertEqual({"compaction": {"auto": True, "buffer": 40000, "keep": {"tokens": 15000}}}, cfg_free)
+
+        # Unknown custom model logs WARN to <id>.log.err and sets {"compaction": {"auto": True}}
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.state.mkdir(parents=True, exist_ok=True)
+        reg = {
+            "id": "oc-unk", "worker": "opencode", "model": "custom/other-model", "alias": "custom-other",
+            "row": "code", "effort": None, "cwd": str(self.work), "worktree": None,
+            "session": None, "state": "RUNNING", "replies": 0,
+            "raw_log": str(self.logs / "oc-unk.log"), "report": {},
+            "timeout": 60, "watch_paths": [], "cmd_stall": 60, "started": "t", "updated": "t",
+            "depth": 1, "parent_id": None, "parent_pid": None,
+            "brief_path": self.brief(), "session_log_start": 0, "prior_sessions": [], "compaction_warned": False,
+        }
+        with mock.patch.dict(os.environ, self.env):
+            mod.execute(reg, "hi", True, 60, 30, 60)
+        cfg_unk = json.loads((self.fake_dir / "opencode_config.3").read_text())
+        self.assertEqual({"compaction": {"auto": True}}, cfg_unk)
+        self.assertIn("WARN", (self.logs / "oc-unk.log.err").read_text())
+
+    def test_perch_settings_dir_shallow_copies_v1_without_mutating_home(self):
+        perch_home = Path(self.env["HOME"]) / ".perch"
+        perch_home.mkdir(parents=True, exist_ok=True)
+        user_settings = perch_home / "cli-settings.json"
+        original = {"version": 1, "autoCompactPercent": 90, "cliLocalTools": True, "roostChoice": "fast"}
+        original_raw = json.dumps(original, indent=2)
+        user_settings.write_text(original_raw)
+
+        res = self.task("start", "perch", "perch-comp", self.brief(),
+                        "--model", "perch-deepseek", "--pinned", "--cwd", str(self.work))
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        expected_dir = str(self.state.parent / "perch-settings")
+        self.assertEqual(expected_dir, (self.fake_dir / "perch_settings_dir.1").read_text())
+        materialized = json.loads((Path(expected_dir) / "cli-settings.json").read_text())
+        self.assertEqual({"version": 1, "autoCompactPercent": 80, "cliLocalTools": True, "roostChoice": "fast"},
+                         materialized)
+        self.assertEqual(original_raw, user_settings.read_text())
+
+    def test_relay_autocompact_flag_for_sonnet_opus_and_haiku(self):
+        mod = load_module()
+        self.assertEqual({"relay-haiku": 160000}, mod.RELAY_AUTOCOMPACT_TOKENS)
+        key_cmd = self.fake_dir / "relay-key"
+        key_cmd.write_text("#!/bin/sh\nprintf 'synthetic-key'\n")
+        key_cmd.chmod(0o755)
+        relay_fake = Path(self.env["HOME"]) / ".relay-fake"
+
+        for idx, (alias, expected) in enumerate(
+            (("relay-sonnet", "250000"), ("relay-opus", "250000"), ("relay-haiku", "160000")), 1
+        ):
+            res = self.task("start", "relay", f"rel-{alias}", self.brief(),
+                            "--model", alias, "--pinned", "--cwd", str(self.work),
+                            RELAY_BASE_URL="https://relay.invalid", TASK_RELAY_KEY_CMD=str(key_cmd))
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+            argv = (relay_fake / f"argv.{idx}").read_bytes().decode().split("\0")[:-1]
+            self.assertIn("--autocompact", argv)
+            self.assertEqual(expected, argv[argv.index("--autocompact") + 1])
+
+    def test_gemini_warning_native_compact_and_universal_rollover(self):
+        mod = load_module()
+        compaction = mod._load_sibling("task_compaction.py")
+        repo = self._init_git_repo("roll-repo")
+        brief_file = Path(self.tmp.name) / "roll-brief.md"
+        brief_file.write_text("Original roll brief content.\n")
+
+        # (a) GEMINI_NATIVE_COMPACT_CONFIRMED = False -> WARN + universal rollover
+        with mock.patch.object(compaction, "compaction_threshold", return_value=40):
+            r1 = self._run_mod(mod, ["start", "gemini", "g-roll", str(brief_file),
+                                     "--write", "--cwd", str(repo)],
+                               {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+        self.assertEqual(0, r1.returncode, r1.stdout + r1.stderr)
+        reg1 = self.reg("g-roll")
+        self.assertTrue(reg1["compaction_warned"])
+        err_text = (self.logs / "g-roll.log.err").read_text()
+        self.assertIn("WARN: gemini session g-roll exceeded 40 est. tokens without native compaction", err_text)
+
+        wt = Path(reg1["worktree"])
+        (wt / "dirty.txt").write_text("uncommitted work\n")
+
+        with mock.patch.object(compaction, "compaction_threshold", return_value=250000):
+            r2 = self._run_mod(mod, ["reply", "g-roll", "continue step 2"],
+                               {"FAKE_ANSWER": "short turn 2"})
+        self.assertEqual(0, r2.returncode, r2.stdout + r2.stderr)
+        reg2 = self.reg("g-roll")
+        self.assertEqual(["SESSION-gemini-1"], reg2["prior_sessions"])
+        self.assertGreater(reg2["session_log_start"], 0)
+        self.assertFalse(reg2["compaction_warned"])
+        argv2 = self.argv(2)
+        self.assertEqual("-p", argv2[0])
+        self.assertNotIn("--conversation", argv2)
+        self.assertEqual(wt.resolve(), Path((self.fake_dir / "cwd.2").read_text().strip()).resolve())
+        roll_prompt = argv2[1]
+        self.assertLessEqual(len(roll_prompt.encode("utf-8")), 8000)
+        self.assertIn("Original roll brief content.", roll_prompt)
+        self.assertIn("STATE: DONE", roll_prompt)
+        self.assertIn("dirty.txt", roll_prompt)
+        self.assertIn("continue step 2", roll_prompt)
+
+        # Turn 3 should resume normally without re-triggering rollover
+        r3 = self._run_mod(mod, ["reply", "g-roll", "turn 3 normal"])
+        self.assertEqual(0, r3.returncode, r3.stdout + r3.stderr)
+        argv3 = self.argv(3)
+        self.assertEqual("--conversation", argv3[0])
+        self.assertEqual(["SESSION-gemini-1"], self.reg("g-roll")["prior_sessions"])
+
+        # Missing brief_path emits "original brief unavailable"
+        brief_missing = Path(self.tmp.name) / "vanishing-brief.md"
+        brief_missing.write_text("Will vanish.\n")
+        with mock.patch.object(compaction, "compaction_threshold", return_value=40):
+            rm1 = self._run_mod(mod, ["start", "gemini", "g-nobrief", str(brief_missing), "--cwd", str(repo)],
+                                {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+        self.assertEqual(0, rm1.returncode, rm1.stdout + rm1.stderr)
+        brief_missing.unlink()
+        rm2 = self._run_mod(mod, ["reply", "g-nobrief", "proceed anyway"], {"FAKE_ANSWER": "ok"})
+        self.assertEqual(0, rm2.returncode, rm2.stdout + rm2.stderr)
+        self.assertIn("original brief unavailable", self.argv(5)[1])
+
+        # (b) GEMINI_NATIVE_COMPACT_CONFIRMED = True -> pre-reply compact + delete-backups, and fallback on failure
+        with mock.patch.object(compaction, "GEMINI_NATIVE_COMPACT_CONFIRMED", True), \
+                mock.patch.object(compaction, "compaction_threshold", return_value=40):
+            rn1 = self._run_mod(mod, ["start", "gemini", "g-nat", str(brief_file), "--cwd", str(repo)],
+                                {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+            self.assertEqual(0, rn1.returncode, rn1.stdout + rn1.stderr)
+            rn2 = self._run_mod(mod, ["reply", "g-nat", "after compact"], {"FAKE_ANSWER": "compact ok"})
+            self.assertEqual(0, rn2.returncode, rn2.stdout + rn2.stderr)
+            c1 = (self.fake_dir / "compact.1").read_bytes().decode().split("\0")[:-1]
+            c2 = (self.fake_dir / "compact.2").read_bytes().decode().split("\0")[:-1]
+            self.assertEqual(["conversations", "compact", "--yes", "SESSION-gemini-1"], c1)
+            self.assertEqual(["conversations", "compact", "--delete-backups", "SESSION-gemini-1"], c2)
+            self.assertEqual([], self.reg("g-nat")["prior_sessions"])
+
+            # Non-zero compact --yes falls back to rollover and logs WARN
+            rn_fail1 = self._run_mod(mod, ["start", "gemini", "g-nat-fail", str(brief_file), "--cwd", str(repo)],
+                                     {"FAKE_ANSWER": " ".join(["tok"] * 80)})
+            self.assertEqual(0, rn_fail1.returncode, rn_fail1.stdout + rn_fail1.stderr)
+            rn_fail2 = self._run_mod(mod, ["reply", "g-nat-fail", "fallback please"],
+                                     {"FAKE_AGY_COMPACT_FAIL": "1", "FAKE_ANSWER": "rolled over"})
+            self.assertEqual(0, rn_fail2.returncode, rn_fail2.stdout + rn_fail2.stderr)
+            self.assertEqual(["SESSION-gemini-1"], self.reg("g-nat-fail")["prior_sessions"])
+            self.assertIn("WARN:", (self.logs / "g-nat-fail.log.err").read_text())
+
+    def test_kill_children_and_cmd_kill_terminate_supervisor_pid_before_worker_pid(self):
+        mod = load_module()
+        self.write_reg("l1-ord", state="RUNNING", pid=os.getpid())
+        (self.state / "l1-ord.tree").write_text(json.dumps({"l1_id": "l1-ord", "turns_used": 1, "quota_baseline": {}}))
+        self.write_reg("l2-ord", state="RUNNING", parent_id="l1-ord", depth=2, pid=111111, worker_pid=222222)
+        calls = []
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "_signal_and_wait_grace"), \
+                mock.patch.object(mod, "_kill_worker", side_effect=lambda p, *a, **kw: calls.append(p)), \
+                mock.patch.object(mod, "finish"):
+            mod._kill_children("l1-ord", grace_seconds=0.02)
+        self.assertEqual([111111, 222222], calls[:2])
+
+        calls.clear()
+        self.write_reg("k-ord", state="RUNNING", depth=2, pid=333333, worker_pid=444444)
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "pid_alive", return_value=True), \
+                mock.patch.object(mod, "_signal_and_wait_grace"), \
+                mock.patch.object(mod, "_kill_worker", side_effect=lambda p, *a, **kw: calls.append(p)), \
+                mock.patch.object(mod, "finish"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            mod.main(["kill", "k-ord"])
+        self.assertEqual([333333, 444444], calls[:2])
+
+    def test_reply_detach_compaction_outside_lock_cleanup_and_no_twin_hop(self):
+        mod = load_module()
+        compaction = mod._load_sibling("task_compaction.py")
+        task_tree = mod._load_sibling("task_tree.py")
+        self.write_reg("l1-det", state="RUNNING", pid=os.getpid())
+        self.write_reg("l2-det", worker="gemini", model="gemini-4-hydrogen-low", alias="hydrogen-low",
+                       state="DONE", parent_id="l1-det", depth=2, session="SID-DET",
+                       raw_log=str(self.logs / "l2-det.log"), compaction_warned=True)
+        lock_state = {"held": False}
+        real_tree_lock = task_tree.tree_lock
+
+        @contextlib.contextmanager
+        def tracking_lock(*a, **kw):
+            with real_tree_lock(*a, **kw):
+                lock_state["held"] = True
+                try:
+                    yield
+                finally:
+                    lock_state["held"] = False
+
+        observed_held = []
+        orig_pre = compaction.gemini_pre_reply_compact
+
+        def spy_pre(*a, **kw):
+            observed_held.append(lock_state["held"])
+            return orig_pre(*a, **kw)
+
+        dummy_proc = mock.Mock(pid=os.getpid())
+        with mock.patch.object(task_tree, "tree_lock", side_effect=tracking_lock), \
+                mock.patch.object(compaction, "GEMINI_NATIVE_COMPACT_CONFIRMED", True), \
+                mock.patch.object(compaction, "gemini_pre_reply_compact", side_effect=spy_pre):
+            with mock.patch.object(mod.subprocess, "Popen", return_value=dummy_proc):
+                r = self._run_mod(mod, ["reply", "l2-det", "go", "--detach"],
+                                  {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-det"})
+                self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+                self.assertEqual([], observed_held)
+            with mock.patch.dict(os.environ, dict(self.env, TASK_DEPTH="1", TASK_PARENT_ID="l1-det")):
+                code = mod._cmd_detached_run("l2-det")
+            self.assertEqual(0, code)
+        self.assertEqual("DONE", self.reg("l2-det")["state"])
+        self.assertEqual([False], observed_held)
+        self.assertFalse(self.reg("l2-det")["compaction_warned"])
+        c1 = (self.fake_dir / "compact.1").read_bytes().decode().split("\0")[:-1]
+        c2 = (self.fake_dir / "compact.2").read_bytes().decode().split("\0")[:-1]
+        self.assertEqual(["conversations", "compact", "--yes", "SID-DET"], c1)
+        self.assertEqual(["conversations", "compact", "--delete-backups", "SID-DET"], c2)
+
+        # Rolled-over detached reply must not run twin_hop
+        self.write_reg("l2-det2", worker="gemini", model="gemini-4-hydrogen-low", alias="hydrogen-low",
+                       state="DONE", parent_id="l1-det", depth=2, session="SID-DET2",
+                       raw_log=str(self.logs / "l2-det2.log"), compaction_warned=True)
+        with mock.patch.object(mod, "TWINS", {"hydrogen-low": "luna"}), \
+                mock.patch.object(mod, "twin_hop", side_effect=AssertionError("twin_hop should not run on reply")):
+            with mock.patch.object(mod.subprocess, "Popen", return_value=dummy_proc):
+                r2 = self._run_mod(mod, ["reply", "l2-det2", "roll", "--detach"],
+                                   {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-det"})
+                self.assertEqual(0, r2.returncode, r2.stdout + r2.stderr)
+            with mock.patch.dict(os.environ, dict(self.env, TASK_DEPTH="1", TASK_PARENT_ID="l1-det",
+                                                  FAKE_MODE="quota")):
+                code2 = mod._cmd_detached_run("l2-det2")
+            self.assertEqual(4, code2)
+        self.assertEqual("QUOTA", self.reg("l2-det2")["state"])
+
+    def test_expand_excluded_and_kill_root_group_empty_rows_and_quota_worktree_cleared(self):
+        mod = load_module()
+        rows = [(10, 1, 10, 0.0), (20, 10, 10, 0.0), (30, 20, 30, 0.0), (40, 10, 10, 0.0)]
+        excl, pgids = mod._expand_excluded(rows, [20], root_pid=10)
+        self.assertEqual({20, 30}, excl)
+        self.assertEqual({30}, pgids)
+        with mock.patch.object(mod, "kill_group") as kg:
+            mod._kill_root_group(10, [], excluded={20}, exclude_pgids={})
+            kg.assert_not_called()
+
+        # Rolled-back QUOTA record clears worktree field to None
+        repo = self._init_git_repo("qwt-repo")
+        self.write_reg("l1-qwt", state="RUNNING", worktree=str(repo))
+        with mock.patch.object(mod, "MAX_TREE_TURNS", 0):
+            rq = self._run_mod(mod, ["start", "l2-qwt", self.brief(), "--row", "code", "--write", "--cwd", str(repo)],
+                               {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-qwt"})
+        self.assertEqual(4, rq.returncode, rq.stdout + rq.stderr)
+        self.assertIsNone(self.reg("l2-qwt")["worktree"])
+
+        # Foreground brief_path bytes included in _prepare_reply_compaction when .prompt absent
+        compaction = mod._load_sibling("task_compaction.py")
+        big_brief = Path(self.tmp.name) / "big-brief.md"
+        big_brief.write_text("B" * 400)
+        reg_fg = {"id": "fg-brief", "worker": "gemini", "model": "gemini-4-hydrogen-low", "alias": "hydrogen-low",
+                  "cwd": str(self.work), "session": "SID-FG", "raw_log": str(self.logs / "fg-brief.log"),
+                  "brief_path": str(big_brief), "session_log_start": 0, "compaction_warned": False}
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(compaction, "compaction_threshold", return_value=80):
+            start_turn, _, _ = mod._prepare_reply_compaction(reg_fg, "next")
+        self.assertTrue(start_turn)
+
+        # Validation nits: TASK_PARENT_ID path traversal & non-ASCII TASK_PARENT_PID
+        bad_pid = self.task("start", "bad-p", self.brief(), "--row", "code", "--cwd", str(self.work),
+                            TASK_DEPTH="1", TASK_PARENT_ID="../evil")
+        self.assertEqual(2, bad_pid.returncode)
+        self.write_reg("l1-asc", state="RUNNING")
+        asc = self.task("start", "l2-asc", self.brief(), "--row", "search", "--cwd", str(self.work),
+                        TASK_DEPTH="1", TASK_PARENT_ID="l1-asc", TASK_PARENT_PID="\u00b2")
+        self.assertEqual(0, asc.returncode, asc.stdout + asc.stderr)
+        self.assertIsNone(self.reg("l2-asc")["parent_pid"])
+
+
+class CoordinatorLifecycleTests(RunnerCase, _FakeClockMixin):
+    def _init_git_repo(self, name="repo"):
+        repo = Path(self.tmp.name) / name
+        repo.mkdir()
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "none"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "f").write_text("base\n")
+        subprocess.run(["git", "-C", str(repo), "add", "f"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        return repo
+
+    def _wait_for_file(self, path, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file() and path.read_text().strip():
+                return path.read_text().strip()
+            time.sleep(0.02)
+        raise AssertionError("timed out waiting for %s" % path)
+
+    def _wait_for_state(self, tid, expected_states, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            p = self.state / f"{tid}.json"
+            if p.is_file():
+                try:
+                    data = json.loads(p.read_text())
+                    if data.get("state") in expected_states:
+                        return data
+                except ValueError:
+                    pass
+            time.sleep(0.02)
+        raise AssertionError("timed out waiting for %s in %s" % (tid, expected_states))
+
+    def test_detach_atomic_concurrency_cap_worktree_rollback_and_reply(self):
+        repo = self._init_git_repo("cap-repo")
+        self.write_reg("l1-cap", worker="gemini", model="gemini-4-neon-high", alias="neon",
+                       worktree=str(repo), state="RUNNING", pid=os.getpid())
+        gate_dir = Path(self.tmp.name) / "gates"
+        gate_dir.mkdir()
+        fast_bin = Path(self.tmp.name) / "cap-bin"
+        fast_bin.mkdir()
+        codex_script = fast_bin / "codex"
+        codex_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            f"gate_dir = {str(gate_dir)!r}\n"
+            "tid = os.environ.get('TASK_PARENT_ID', '')\n"
+            "# Wait until release file for this PID or all.go exists\n"
+            "while not os.path.exists(os.path.join(gate_dir, 'release.' + str(os.getpid()))) "
+            "and not os.path.exists(os.path.join(gate_dir, 'release.all')):\n"
+            "    time.sleep(0.02)\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'SID-CAP'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', "
+            "'text': 'STATE: DONE\\nANSWER: cap ok\\nEVIDENCE: cap:1\\nMISSING:'}}))\n"
+        )
+        codex_script.chmod(0o755)
+        env = {"PATH": str(fast_bin) + os.pathsep + self.env["PATH"],
+               "TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-cap", "TASK_PARENT_PID": str(os.getpid())}
+        try:
+            for i in range(1, 5):
+                res = self.task("start", f"c-{i}", self.brief(f"task {i}\n"), "--row", "search",
+                                "--write", "--detach", "--cwd", str(repo), **env)
+                self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+                self.assertIn("RUNNING", res.stdout)
+                self.assertTrue((self.logs / f"c-{i}.prompt").is_file())
+                self.assertEqual("RUNNING", self.reg(f"c-{i}")["state"])
+
+            listed = self.task("list").stdout
+            self.assertNotIn("l1-cap.tree", listed)
+
+            res5 = self.task("start", "c-5", self.brief(), "--row", "search",
+                             "--write", "--detach", "--cwd", str(repo), **env)
+            self.assertEqual(2, res5.returncode)
+            self.assertFalse((repo / ".worktrees" / "c-5").exists())
+            branch_check = subprocess.run(["git", "-C", str(repo), "branch", "--list", "task/c-5"],
+                                          capture_output=True, text=True)
+            self.assertEqual("", branch_check.stdout.strip())
+
+            # Finish c-4 so active == 3, then race 2 simultaneous --detach calls
+            c4_wpid = self._wait_for_state("c-4", ("RUNNING",)).get("worker_pid")
+            deadline = time.monotonic() + 3.0
+            while not c4_wpid and time.monotonic() < deadline:
+                time.sleep(0.02)
+                c4_wpid = self.reg("c-4").get("worker_pid")
+            self.assertTrue(c4_wpid)
+            (gate_dir / f"release.{c4_wpid}").write_text("go")
+            self._wait_for_state("c-4", ("DONE",))
+
+            barrier = threading.Barrier(2)
+            race_results = []
+
+            def launch(tid):
+                barrier.wait(timeout=5)
+                race_results.append((tid, self.task("start", tid, self.brief(), "--row", "search",
+                                                    "--write", "--detach", "--cwd", str(repo), **env)))
+
+            t1 = threading.Thread(target=launch, args=("c-race-a",))
+            t2 = threading.Thread(target=launch, args=("c-race-b",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            codes = sorted(r.returncode for _, r in race_results)
+            self.assertEqual([0, 2], codes, [(t, r.returncode, r.stdout, r.stderr) for t, r in race_results])
+            for tid, res in race_results:
+                if res.returncode == 2:
+                    self.assertFalse((repo / ".worktrees" / tid).exists())
+
+            # Test reply --detach refreshes parent_pid and respects cap (currently 4 running -> rejected)
+            rep_blocked = self.task("reply", "c-4", "again", "--detach",
+                                    **dict(env, TASK_PARENT_PID="99999"))
+            self.assertEqual(2, rep_blocked.returncode)
+        finally:
+            (gate_dir / "release.all").write_text("go")
+
+        self._wait_for_state("c-1", ("DONE",))
+        self._wait_for_state("c-2", ("DONE",))
+        self._wait_for_state("c-3", ("DONE",))
+        for tid, res in race_results:
+            if res.returncode == 0:
+                self._wait_for_state(tid, ("DONE",))
+
+        rep_ok = self.task("reply", "c-4", "follow up", "--detach",
+                           **dict(env, TASK_PARENT_PID="54321"))
+        self.assertEqual(0, rep_ok.returncode, rep_ok.stdout + rep_ok.stderr)
+        done_c4 = self._wait_for_state("c-4", ("DONE",))
+        self.assertEqual(54321, done_c4["parent_pid"])
+
+    def test_task_wait_dedup_heartbeat_any_timeout_exit_codes_and_guards(self):
+        mod = load_module()
+        self.write_reg("l1-w", state="RUNNING", pid=os.getpid())
+        self.write_reg("other-l1", state="DONE")
+        self.write_reg("other-child", state="DONE", parent_id="other-l1", depth=2)
+        self.write_reg("w-done", state="DONE", parent_id="l1-w", depth=2,
+                       report={"state": "DONE", "answer": "done ok"})
+        self.write_reg("w-fail", state="FAIL", parent_id="l1-w", depth=2,
+                       report={"state": "FAIL", "answer": "failed"})
+        self.write_reg("w-need", state="NEED-INPUT", parent_id="l1-w", depth=2,
+                       report={"state": "NEED-INPUT", "answer": "need input"})
+        self.write_reg("w-quota", state="QUOTA", parent_id="l1-w", depth=2,
+                       report={"state": "QUOTA", "answer": "quota"})
+
+        # Guards: self-wait and non-child wait at depth 1
+        self.assertEqual(2, self.task("wait", "l1-w", TASK_DEPTH="1", TASK_PARENT_ID="l1-w").returncode)
+        self.assertEqual(2, self.task("wait", "other-child", TASK_DEPTH="1", TASK_PARENT_ID="l1-w").returncode)
+
+        # Dedup + aggregation priority: 4 > 1 > 3 > 0
+        res_agg = self.task("wait", "w-done", "w-need", "w-fail", "w-done", "w-quota")
+        self.assertEqual(4, res_agg.returncode)
+        self.assertEqual(1, res_agg.stdout.count("w-done | DONE"))
+        self.assertIn("\n\n", res_agg.stdout)
+
+        self.assertEqual(1, self.task("wait", "w-done", "w-need", "w-fail").returncode)
+        self.assertEqual(3, self.task("wait", "w-done", "w-need").returncode)
+        self.assertEqual(0, self.task("wait", "w-done").returncode)
+
+        # Live sleeper child for --any, --timeout, and heartbeat
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()) if sleeper.poll() is None else None)
+        self.write_reg("w-run", state="RUNNING", parent_id="l1-w", depth=2, pid=sleeper.pid)
+
+        res_any = self.task("wait", "w-run", "w-done", "--any")
+        self.assertEqual(0, res_any.returncode)
+        self.assertIn("w-run | RUNNING", res_any.stdout)
+        self.assertIn("w-done | DONE", res_any.stdout)
+
+        # Timeout without --any returns 5 (mocked clock: zero real-time wait)
+        out_to = io.StringIO()
+        err_to = io.StringIO()
+        fake_mono = [0.0]
+
+        def step_sleep(_secs):
+            fake_mono[0] += 0.3
+
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "WAIT_POLL_SECONDS", 0.3), \
+                mock.patch.object(mod, "WAIT_HEARTBEAT_SECONDS", 0.2), \
+                mock.patch.object(mod.time, "monotonic", side_effect=lambda: fake_mono[0]), \
+                mock.patch.object(mod.time, "sleep", side_effect=step_sleep), \
+                contextlib.redirect_stdout(out_to), \
+                contextlib.redirect_stderr(err_to):
+            code_to = mod.main(["wait", "w-run", "--timeout", "1"])
+        self.assertEqual(5, code_to)
+        self.assertIn("waiting (", err_to.getvalue())
+        self.assertNotIn("waiting (", out_to.getvalue())
+
+        # Heartbeat + completion when target transitions to DONE
+        def finish_soon():
+            time.sleep(0.06)
+            sleeper.terminate()
+            sleeper.wait()
+            self.write_reg("w-run", state="DONE", parent_id="l1-w", depth=2,
+                           report={"state": "DONE", "answer": "finished"})
+
+        t = threading.Thread(target=finish_soon)
+        t.start()
+        out_hb = io.StringIO()
+        err_hb = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "WAIT_POLL_SECONDS", 0.01), \
+                mock.patch.object(mod, "WAIT_HEARTBEAT_SECONDS", 0.02), \
+                contextlib.redirect_stdout(out_hb), \
+                contextlib.redirect_stderr(err_hb):
+            code_hb = mod.main(["wait", "w-run"])
+        t.join(timeout=5)
+        self.assertEqual(0, code_hb)
+        self.assertIn("waiting (", err_hb.getvalue())
+        self.assertNotIn("waiting (", out_hb.getvalue())
+        self.assertIn("w-run | DONE", out_hb.getvalue())
+
+    def test_l1_stays_live_past_cmd_stall_while_child_running(self):
+        mod = load_module()
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()) if sleeper.poll() is None else None)
+        self.write_reg("l2-live", state="RUNNING", parent_id="l1-live", depth=2, pid=sleeper.pid)
+
+        ticks = [0]
+        orig_has_running = None
+
+        with self._fake_clock(mod, step=0.15) as clock:
+            # Intercept has_running_children via task_tree after 4 ticks (~0.6s > cmd_stall=0.3s)
+            def ready_like():
+                return False
+
+            task_tree = mod._load_sibling("task_tree.py")
+            real_has = task_tree.has_running_children
+
+            def fake_has(sdir, l1_id, refresh_fn=None):
+                ticks[0] += 1
+                if ticks[0] == 5:
+                    self.write_reg("l2-live", state="DONE", parent_id="l1-live", depth=2,
+                                   report={"state": "DONE", "answer": "done"})
+                return real_has(sdir, l1_id, refresh_fn=refresh_fn)
+
+            with mock.patch.object(task_tree, "has_running_children", side_effect=fake_has):
+                res = self._run_in_process(
+                    mod,
+                    ["start", "l1-live", self.brief(), "--row", "coordinate", "--cwd", str(self.work)],
+                    extra_env={"FAKE_MODE": "command_hang", "TASK_CPU_POLL": "0.05"},
+                    stall_override=0.2,
+                    cmd_stall_override=0.3,
+                )
+        self.assertEqual(1, res.returncode, res.stdout + res.stderr)
+        self.assertGreaterEqual(ticks[0], 5)
+        self.assertGreater(clock[0], 0.8)
+        self.assertIn("killed: stall", self.reg("l1-live")["report"]["answer"])
+
+    def test_status_renders_children_and_parent(self):
+        self.write_reg("l1-st", worker="gemini", model="gemini-4-neon-high", alias="neon",
+                       state="DONE", depth=1,
+                       runs=[{"first_output_s": 0.5, "started": "2026-11-17T00:00:00+00:00",
+                              "finished": "2026-11-17T00:00:02+00:00"}],
+                       report={"state": "DONE", "answer": "coord done"}, raw_log="/x/l1.log")
+        self.write_reg("l2-a", worker="codex", model="gpt-6-luna", alias="luna",
+                       state="DONE", parent_id="l1-st", depth=2, started="2026-11-17T00:00:01+00:00",
+                       report={"state": "DONE", "answer": "first ok"}, raw_log="/x/l2a.log")
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()) if sleeper.poll() is None else None)
+        self.write_reg("l2-b", worker="opencode", model="opencode-go/deepseek-v4.1-flash", alias="deepseek",
+                       state="RUNNING", parent_id="l1-st", depth=2, pid=sleeper.pid,
+                       started="2026-11-17T00:00:02+00:00", raw_log="/x/l2b.log")
+        self.write_reg("l2-c", worker="codex", model="gpt-6-sol", alias="sol",
+                       state="FAIL", parent_id="l1-st", depth=2, started="2026-11-17T00:00:03+00:00",
+                       report={"state": "FAIL", "answer": "boom"}, raw_log="/x/l2c.log")
+
+        st_l1 = self.task("status", "l1-st")
+        self.assertEqual(0, st_l1.returncode, st_l1.stdout + st_l1.stderr)
+        lines = st_l1.stdout.splitlines()
+        children_idx = next(i for i, line in enumerate(lines) if line.startswith("CHILDREN (3:"))
+        timing_idx = next(i for i, line in enumerate(lines) if line.startswith("timing:"))
+        raw_idx = next(i for i, line in enumerate(lines) if line.startswith("RAW:"))
+        self.assertLess(children_idx, timing_idx)
+        self.assertLess(timing_idx, raw_idx)
+        self.assertIn("1 done, 1 running, 1 fail", lines[children_idx])
+        self.assertIn("l2-a | DONE | first ok", st_l1.stdout)
+
+        st_l2 = self.task("status", "l2-a")
+        self.assertEqual(0, st_l2.returncode, st_l2.stdout + st_l2.stderr)
+        self.assertIn("PARENT: l1-st (depth 2)", st_l2.stdout)
+
+    def test_teardown_paths_timeout_sigterm_early_exit_kill_and_sigkill_l1(self):
+        mod = load_module()
+        fast_bin = Path(self.tmp.name) / "td-bin"
+        fast_bin.mkdir()
+
+        # Fake codex helper: if FAKE_GC_TAG is set, spawns a real start_new_session=True grandchild and records its PID
+        (fast_bin / "codex").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, subprocess, sys, time\n"
+            "tag = os.environ.get('FAKE_GC_TAG')\n"
+            "fdir = os.environ['FAKE_DIR']\n"
+            "if tag:\n"
+            "    gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+            "    open(os.path.join(fdir, f'gc.{tag}.pid'), 'w').write(str(gc.pid))\n"
+            "    if os.environ.get('FAKE_FINISH_ON_TERM') == '1':\n"
+            "        # Sleep briefly until gate file appears to test finishing DONE during grace window\n"
+            "        gate = os.path.join(fdir, f'done.{tag}')\n"
+            "        while not os.path.exists(gate):\n"
+            "            time.sleep(0.02)\n"
+            "        gc.terminate()\n"
+            "        gc.wait()\n"
+            "        print(json.dumps({'type': 'thread.started', 'thread_id': 'SID-GC'}))\n"
+            "        print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', "
+            "'text': 'STATE: DONE\\nANSWER: finished in grace\\nEVIDENCE: gc:1\\nMISSING:'}}))\n"
+            "        sys.exit(0)\n"
+            "    time.sleep(60)\n"
+            "else:\n"
+            "    # L1 launcher: waits on trigger file or finishes immediately\n"
+            "    wait_file = os.environ.get('L1_WAIT_FILE')\n"
+            "    if wait_file:\n"
+            "        while not os.path.exists(wait_file):\n"
+            "            time.sleep(0.02)\n"
+            "    print(json.dumps({'type': 'thread.started', 'thread_id': 'SID-L1'}))\n"
+            "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', "
+            "'text': 'STATE: DONE\\nANSWER: l1 done\\nEVIDENCE: l1:1\\nMISSING:'}}))\n"
+        )
+        (fast_bin / "codex").chmod(0o755)
+        base_env = dict(self.env, PATH=str(fast_bin) + os.pathsep + self.env["PATH"])
+
+        def spawn_l2(l1_id, l2_id, tag, l1_pid=None, finish_on_term=False):
+            env = dict(base_env, TASK_DEPTH="1", TASK_PARENT_ID=l1_id, FAKE_GC_TAG=tag,
+                       TASK_CPU_POLL="0.05")
+            if l1_pid is not None:
+                env["TASK_PARENT_PID"] = str(l1_pid)
+            if finish_on_term:
+                env["FAKE_FINISH_ON_TERM"] = "1"
+            res = subprocess.run([sys.executable, str(SCRIPT), "start", l2_id, self.brief(),
+                                  "--row", "search", "--detach", "--cwd", str(self.work)],
+                                 env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+            gc_pid = int(self._wait_for_file(self.fake_dir / f"gc.{tag}.pid"))
+            self.addCleanup(lambda p=gc_pid: os.kill(p, signal.SIGKILL) if mod.pid_alive(p) else None)
+            return gc_pid
+
+        # (a) L1 watchdog timeout kills L2 and its start_new_session grandchild
+        l1_wait_a = Path(self.tmp.name) / "l1_a.go"
+        with self._fake_clock(mod, step=0.25, ready=lambda: (self.fake_dir / "gc.a.pid").is_file()) as clock:
+            # Start L2 child once L1 is RUNNING; use a helper thread waiting for l1-a.json
+            gc_holder = []
+
+            def launch_a():
+                self._wait_for_state("l1-a", ("RUNNING",))
+                gc_holder.append(spawn_l2("l1-a", "l2-a", "a", l1_pid=os.getpid()))
+
+            ta = threading.Thread(target=launch_a)
+            ta.start()
+            res_a = self._run_in_process(
+                mod,
+                ["start", "codex", "l1-a", self.brief(), "--model", "sol", "--row", "coordinate",
+                 "--timeout", "1", "--cwd", str(self.work)],
+                extra_env=dict(base_env, L1_WAIT_FILE=str(l1_wait_a), TASK_CPU_POLL="0.05"),
+            )
+            ta.join(timeout=10)
+        self.assertEqual(1, res_a.returncode)
+        self.assertEqual("FAIL", self.reg("l2-a")["state"])
+        deadline = time.monotonic() + 3.0
+        while mod.pid_alive(gc_holder[0]) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(mod.pid_alive(gc_holder[0]))
+
+        # (b) SIGTERM to L1 kills L2 and its grandchild
+        l1_wait_b = Path(self.tmp.name) / "l1_b.go"
+        p_b = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "start", "codex", "l1-b", self.brief(),
+             "--model", "sol", "--row", "coordinate", "--cwd", str(self.work)],
+            env=dict(base_env, L1_WAIT_FILE=str(l1_wait_b)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self._wait_for_state("l1-b", ("RUNNING",))
+        gc_b = spawn_l2("l1-b", "l2-b", "b", l1_pid=p_b.pid)
+        p_b.terminate()
+        p_b.wait(timeout=10)
+        self.assertEqual("FAIL", self._wait_for_state("l2-b", ("FAIL",))["state"])
+        self.assertFalse(mod.pid_alive(gc_b))
+
+        # (c) Early normal exit of L1 kills running L2 without clobbering a child finishing DONE DURING grace
+        l1_wait_c = Path(self.tmp.name) / "l1_c.go"
+        p_c = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "start", "codex", "l1-c", self.brief(),
+             "--model", "sol", "--row", "coordinate", "--cwd", str(self.work)],
+            env=dict(base_env, L1_WAIT_FILE=str(l1_wait_c)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self._wait_for_state("l1-c", ("RUNNING",))
+        gc_c1 = spawn_l2("l1-c", "l2-c-slow", "c1", l1_pid=p_c.pid)
+        # Spawn a child process that traps SIGTERM and writes DONE during _kill_children's 2.0s grace window
+        fin_script = (
+            "import json, os, signal, sys, time\n"
+            "reg_path = sys.argv[1]\n"
+            "got_term = [False]\n"
+            "signal.signal(signal.SIGTERM, lambda *a: got_term.__setitem__(0, True))\n"
+            "while not got_term[0]:\n"
+            "    time.sleep(0.02)\n"
+            "time.sleep(0.05)\n"
+            "reg = json.load(open(reg_path))\n"
+            "reg['state'] = 'DONE'\n"
+            "reg['report'] = {'state': 'DONE', 'answer': 'finished in grace'}\n"
+            "reg.pop('pid', None)\n"
+            "open(reg_path, 'w').write(json.dumps(reg))\n"
+        )
+        fin_proc = subprocess.Popen([sys.executable, "-c", fin_script, str(self.state / "l2-c-fin.json")])
+        self.addCleanup(lambda: (fin_proc.kill(), fin_proc.wait()) if fin_proc.poll() is None else None)
+        self.write_reg("l2-c-fin", state="RUNNING", parent_id="l1-c", depth=2, pid=fin_proc.pid)
+        l1_wait_c.write_text("go")
+        p_c.wait(timeout=10)
+        fin_proc.wait(timeout=5)
+        self.assertEqual(0, p_c.returncode)
+        self.assertEqual("FAIL", self._wait_for_state("l2-c-slow", ("FAIL",))["state"])
+        self.assertEqual("DONE", self.reg("l2-c-fin")["state"])
+        self.assertFalse(mod.pid_alive(gc_c1))
+
+        # (d) task kill: multi-ID dedup + idempotent no-op on DONE + depth-1 guard + task kill <l1-id> sync
+        self.write_reg("l1-k", state="RUNNING", pid=os.getpid())
+        gc_d = spawn_l2("l1-k", "l2-k1", "d", l1_pid=os.getpid())
+        self.write_reg("l2-kdone", state="DONE", parent_id="l1-k", depth=2,
+                       report={"state": "DONE", "answer": "already done"})
+        res_k_bad = self.task("kill", "l2-a", TASK_DEPTH="1", TASK_PARENT_ID="l1-k")
+        self.assertEqual(2, res_k_bad.returncode)
+
+        res_k = self.task("kill", "l2-k1", "l2-kdone", "l2-k1", TASK_DEPTH="1", TASK_PARENT_ID="l1-k")
+        self.assertEqual(0, res_k.returncode, res_k.stdout + res_k.stderr)
+        self.assertEqual(1, res_k.stdout.count("l2-k1 | FAIL"))
+        self.assertEqual("DONE", self.reg("l2-kdone")["state"])
+        self.assertFalse(mod.pid_alive(gc_d))
+
+        # Blocking Finding 1 regression: task kill <l1-id> must not return before L2 + grandchild stop
+        l1_wait_d = Path(self.tmp.name) / "l1_d.go"
+        p_d = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "start", "codex", "l1-ksync", self.brief(),
+             "--model", "sol", "--row", "coordinate", "--cwd", str(self.work)],
+            env=dict(base_env, L1_WAIT_FILE=str(l1_wait_d)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: (p_d.kill(), p_d.wait()) if p_d.poll() is None else None)
+        self._wait_for_state("l1-ksync", ("RUNNING",))
+        gc_ksync = spawn_l2("l1-ksync", "l2-ksync", "ksync", l1_pid=p_d.pid)
+        res_kl1 = self.task("kill", "l1-ksync")
+        self.assertEqual(0, res_kl1.returncode, res_kl1.stdout + res_kl1.stderr)
+        # Immediately on return (no waiting loop), L2 must be FAIL and grandchild dead
+        self.assertEqual("FAIL", self.reg("l2-ksync")["state"])
+        self.assertFalse(mod.pid_alive(gc_ksync))
+        p_d.wait(timeout=10)
+
+        # (e) SIGKILL of L1 kills L2 via heartbeat; resumed L1 with newer pid does NOT false-kill
+        p_e = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (p_e.kill(), p_e.wait()) if p_e.poll() is None else None)
+        self.write_reg("l1-e", state="RUNNING", pid=p_e.pid)
+        gc_e = spawn_l2("l1-e", "l2-e", "e", l1_pid=p_e.pid)
+
+        # Simulate L1 resumed with a newer live PID before old PID dies -> L2 must NOT false-kill
+        p_e_new = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (p_e_new.kill(), p_e_new.wait()) if p_e_new.poll() is None else None)
+        self.write_reg("l1-e", state="RUNNING", pid=p_e_new.pid)
+        p_e.kill()
+        p_e.wait()
+        time.sleep(0.25)
+        self.assertEqual("RUNNING", self.reg("l2-e")["state"])
+        self.assertTrue(mod.pid_alive(gc_e))
+
+        # Now test actual L1 SIGKILL when parent_reg["pid"] == parent_pid (dead)
+        p_e2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (p_e2.kill(), p_e2.wait()) if p_e2.poll() is None else None)
+        self.write_reg("l1-e2", state="RUNNING", pid=p_e2.pid)
+        gc_e2 = spawn_l2("l1-e2", "l2-e2", "e2", l1_pid=p_e2.pid)
+        p_e2.kill()
+        p_e2.wait()
+        self._wait_for_state("l2-e2", ("FAIL",))
+        deadline = time.monotonic() + 3.0
+        while mod.pid_alive(gc_e2) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(mod.pid_alive(gc_e2))
+        self.task("kill", "l2-e")
+
+    def test_concurrent_reply_detach_serializes_under_tree_lock(self):
+        self.write_reg("l1-rep-race", state="RUNNING", pid=os.getpid())
+        gate_dir = Path(self.tmp.name) / "rep-gates"
+        gate_dir.mkdir()
+        fast_bin = Path(self.tmp.name) / "rep-bin"
+        fast_bin.mkdir()
+        (fast_bin / "codex").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, time\n"
+            f"gate_dir = {str(gate_dir)!r}\n"
+            "if os.environ.get('HOLD_REPLY') == '1':\n"
+            "    while not os.path.exists(os.path.join(gate_dir, 'go')):\n"
+            "        time.sleep(0.02)\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'SID-RR'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', "
+            "'text': 'STATE: DONE\\nANSWER: rr ok\\nEVIDENCE: rr:1\\nMISSING:'}}))\n"
+        )
+        (fast_bin / "codex").chmod(0o755)
+        env = {"PATH": str(fast_bin) + os.pathsep + self.env["PATH"],
+               "TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-rep-race", "TASK_PARENT_PID": str(os.getpid())}
+        s_res = self.task("start", "l2-rr", self.brief(), "--row", "search", "--cwd", str(self.work), **env)
+        self.assertEqual(0, s_res.returncode, s_res.stdout + s_res.stderr)
+
+        barrier = threading.Barrier(2)
+        results = []
+
+        def launch():
+            barrier.wait(timeout=5)
+            results.append(self.task("reply", "l2-rr", "concurrent", "--detach",
+                                     **dict(env, HOLD_REPLY="1")))
+
+        try:
+            t1 = threading.Thread(target=launch)
+            t2 = threading.Thread(target=launch)
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+        finally:
+            (gate_dir / "go").write_text("go")
+        self._wait_for_state("l2-rr", ("DONE",))
+        self.assertEqual([0, 2], sorted(r.returncode for r in results),
+                         [(r.returncode, r.stdout, r.stderr) for r in results])
+        self.assertEqual(1, self.reg("l2-rr")["replies"])
+
 
 
 if __name__ == "__main__":
