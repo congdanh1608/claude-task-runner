@@ -67,7 +67,7 @@ if ! check_env_gate; then
 fi
 
 # Step 2: unit tests
-python3 -m unittest discover -s scripts/tests -p 'test_*.py' || fail tests "unit tests failed"
+python3 scripts/run-tests.py || fail tests "unit tests failed"
 
 # Step 3: validate plugin
 claude plugin validate . || fail validate "claude plugin validate failed"
