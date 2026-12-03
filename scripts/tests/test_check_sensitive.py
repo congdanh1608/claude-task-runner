@@ -27,12 +27,13 @@ class CheckSensitiveTests(unittest.TestCase):
             text=True,
         )
 
-    def _run_scan(self, *args, denylist_path=None, name_dirs=None, name_allow=None, url_allow=None):
+    def _run_scan(self, *args, denylist_path=None, name_dirs=None, name_allow=None, url_allow=None, email_allow=None):
         env = dict(os.environ)
         env.pop('PLUGIN_DENYLIST', None)
         env.pop('PLUGIN_NAME_DIRS', None)
         env.pop('PLUGIN_NAME_ALLOW', None)
         env.pop('PLUGIN_URL_ALLOW', None)
+        env.pop('PLUGIN_EMAIL_ALLOW', None)
         if denylist_path is not None:
             env['PLUGIN_DENYLIST'] = str(denylist_path)
         if name_dirs is not None:
@@ -41,6 +42,8 @@ class CheckSensitiveTests(unittest.TestCase):
             env['PLUGIN_NAME_ALLOW'] = name_allow
         if url_allow is not None:
             env['PLUGIN_URL_ALLOW'] = url_allow
+        if email_allow is not None:
+            env['PLUGIN_EMAIL_ALLOW'] = email_allow
         return subprocess.run(
             ['python3', str(SCRIPT), *args],
             cwd=self.temp,
@@ -295,6 +298,47 @@ class CheckSensitiveTests(unittest.TestCase):
         hist_out = res_hist.stdout + res_hist.stderr
         self.assertIn(':urls.txt:1: url-host', hist_out)
         self.assertNotIn(bad_host, hist_out)
+
+    def test_email_allow_permits_author_and_content_case_insensitively(self):
+        allowed_email = 'owner' + '@' + 'example.com'
+        other_email = 'other' + '@' + 'example.org'
+
+        self._git('config', 'user.email', allowed_email)
+        (self.temp / 'contact.txt').write_text('Reach ' + allowed_email + ' here\n', encoding='utf-8')
+        self._git('add', 'contact.txt')
+        self._git('commit', '-m', 'add allowed email')
+
+        # Unset or empty PLUGIN_EMAIL_ALLOW keeps flagging both content and author-email.
+        for empty_val in (None, '', ' , '):
+            res_tree = self._run_scan('--all', email_allow=empty_val)
+            self.assertEqual(1, res_tree.returncode)
+            self.assertIn('contact.txt:1: email', res_tree.stdout + res_tree.stderr)
+
+            res_hist = self._run_scan('--history', email_allow=empty_val)
+            self.assertEqual(1, res_hist.returncode)
+            hist_out = res_hist.stdout + res_hist.stderr
+            self.assertIn(':author-email', hist_out)
+            self.assertIn(':contact.txt:1: email', hist_out)
+
+        # With PLUGIN_EMAIL_ALLOW (trimmed, case-insensitive), allowed email passes all scans.
+        allow_val = 'extra' + '@' + 'example.net, ' + allowed_email.upper()
+        self.assertEqual(0, self._run_scan('--all', email_allow=allow_val).returncode)
+        self.assertEqual(0, self._run_scan('--history', email_allow=allow_val).returncode)
+
+        # A different non-noreply address is still flagged in content and history.
+        (self.temp / 'other.txt').write_text('Contact ' + other_email + ' instead\n', encoding='utf-8')
+        self._git('add', 'other.txt')
+        res_other_staged = self._run_scan(email_allow=allow_val)
+        self.assertEqual(1, res_other_staged.returncode)
+        self.assertIn('other.txt:1: email', res_other_staged.stdout + res_other_staged.stderr)
+
+        self._git('config', 'user.email', other_email)
+        self._git('commit', '-m', 'add other email')
+        res_other_hist = self._run_scan('--history', email_allow=allow_val)
+        self.assertEqual(1, res_other_hist.returncode)
+        other_hist_out = res_other_hist.stdout + res_other_hist.stderr
+        self.assertIn(':author-email', other_hist_out)
+        self.assertIn(':other.txt:1: email', other_hist_out)
 
     def test_usage_error_exits_with_2(self):
         res = self._run_scan('--not-a-real-flag')

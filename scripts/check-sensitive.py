@@ -12,6 +12,8 @@ Optional env vars:
   PLUGIN_NAME_ALLOW: comma-separated case-insensitive names excluded from
                      PLUGIN_NAME_DIRS matches.
   PLUGIN_URL_ALLOW: comma-separated extra allowed URL hosts (exact or subdomain).
+  PLUGIN_EMAIL_ALLOW: comma-separated case-insensitive exact email addresses
+                      accepted as author/committer emails and in content.
 """
 import argparse
 import glob
@@ -175,11 +177,23 @@ def _is_allowed_url_host(host, allowlist):
     return any(lowered == allowed or lowered.endswith('.' + allowed) for allowed in allowlist)
 
 
-def scan_line(line, denylist, project_name_rx, url_allow):
+def load_email_allow():
+    raw = os.environ.get('PLUGIN_EMAIL_ALLOW', '')
+    if not raw:
+        return frozenset()
+    return frozenset(item.strip().lower() for item in raw.split(',') if item.strip())
+
+
+def _is_allowed_author_email(addr, email_allow):
+    lowered = addr.lower()
+    return lowered.endswith(NOREPLY_SUFFIX) or lowered in email_allow
+
+
+def scan_line(line, denylist, project_name_rx, url_allow, email_allow):
     if 'sensitive-ok' in line:
         return []
     found = [name for name, rx in RULES if rx.search(line)]
-    if any(e not in ALLOW_EMAIL for e in EMAIL.findall(line)):
+    if any(e not in ALLOW_EMAIL and e.lower() not in email_allow for e in EMAIL.findall(line)):
         found.append('email')
     if any(not _is_allowed_url_host(h, url_allow) for h in URL_HOST.findall(line)):
         found.append('url-host')
@@ -200,7 +214,7 @@ def read_blob(path, all_files):
     return git('show', f':{path}')
 
 
-def scan_tree(all_files, denylist, project_name_rx, url_allow):
+def scan_tree(all_files, denylist, project_name_rx, url_allow, email_allow):
     names = (
         git('ls-files', '-z')
         if all_files
@@ -216,12 +230,12 @@ def scan_tree(all_files, denylist, project_name_rx, url_allow):
         if b'\0' in blob[:8000]:
             continue
         for lineno, line in enumerate(blob.decode('utf-8', errors='ignore').splitlines(), 1):
-            for name in scan_line(line, denylist, project_name_rx, url_allow):
+            for name in scan_line(line, denylist, project_name_rx, url_allow, email_allow):
                 hits.append(f'{f}:{lineno}: {name}')
     return hits
 
 
-def scan_history(denylist, project_name_rx, url_allow):
+def scan_history(denylist, project_name_rx, url_allow, email_allow):
     if not git('rev-list', '--all').strip():
         return []
     hits = []
@@ -233,7 +247,7 @@ def scan_history(denylist, project_name_rx, url_allow):
         if len(parts) != 3:
             continue
         commit, ae, ce = parts
-        if not ae.lower().endswith(NOREPLY_SUFFIX) or not ce.lower().endswith(NOREPLY_SUFFIX):
+        if not _is_allowed_author_email(ae, email_allow) or not _is_allowed_author_email(ce, email_allow):
             hits.append(f'{commit}:author-email')
 
     diff_raw = git(
@@ -270,7 +284,7 @@ def scan_history(denylist, project_name_rx, url_allow):
             continue
         if line.startswith('+') and not line.startswith('+++'):
             new_lineno += 1
-            for name in scan_line(line[1:], denylist, project_name_rx, url_allow):
+            for name in scan_line(line[1:], denylist, project_name_rx, url_allow, email_allow):
                 hits.append(f'{commit}:{current_file}:{new_lineno}: {name}')
         elif line.startswith(' '):
             new_lineno += 1
@@ -288,7 +302,9 @@ def parse_args(argv):
             '                     subdirs are matched as whole words (`project-name`).\n'
             '  PLUGIN_NAME_ALLOW  Comma-separated case-insensitive names excluded from\n'
             '                     PLUGIN_NAME_DIRS matches.\n'
-            '  PLUGIN_URL_ALLOW   Comma-separated extra allowed URL hosts (exact or subdomain).'
+            '  PLUGIN_URL_ALLOW   Comma-separated extra allowed URL hosts (exact or subdomain).\n'
+            '  PLUGIN_EMAIL_ALLOW Comma-separated case-insensitive exact email addresses\n'
+            '                     accepted as author/committer emails and in content.'
         ),
     )
     parser.add_argument('--all', action='store_true', help='Scan all tracked files instead of staged.')
@@ -301,12 +317,13 @@ def main():
     denylist = load_denylist()
     project_name_rx = load_project_names()
     url_allow = load_url_allow()
+    email_allow = load_email_allow()
     try:
         hits = []
         if args.all or not args.history:
-            hits.extend(scan_tree(args.all, denylist, project_name_rx, url_allow))
+            hits.extend(scan_tree(args.all, denylist, project_name_rx, url_allow, email_allow))
         if args.history:
-            hits.extend(scan_history(denylist, project_name_rx, url_allow))
+            hits.extend(scan_history(denylist, project_name_rx, url_allow, email_allow))
     except subprocess.CalledProcessError as exc:
         print(f'check-sensitive: git error (exit {exc.returncode})', file=sys.stderr)
         return 2
