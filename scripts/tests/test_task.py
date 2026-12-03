@@ -875,7 +875,7 @@ class WorkerSwitchTests(RunnerCase):
         self.assertFalse(saved["luna"])
 
 
-class StartTests(RunnerCase):
+class _FakeClockMixin:
     @contextlib.contextmanager
     def _fake_clock(self, task, step=0.5, real_wait_cap=0.02, ready=None, ready_timeout=5.0):
         clock = [0.0]
@@ -956,6 +956,8 @@ class StartTests(RunnerCase):
             code = task.main(argv)
         return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
 
+
+class StartTests(RunnerCase, _FakeClockMixin):
     def test_codex_done_session_and_report(self):
         res = self.start("codex", "t1")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -3321,8 +3323,136 @@ class CoordinatorRoutingTests(RunnerCase):
             self.assertEqual(["SESSION-gemini-1"], self.reg("g-nat-fail")["prior_sessions"])
             self.assertIn("WARN:", (self.logs / "g-nat-fail.log.err").read_text())
 
+    def test_kill_children_and_cmd_kill_terminate_supervisor_pid_before_worker_pid(self):
+        mod = load_module()
+        self.write_reg("l1-ord", state="RUNNING", pid=os.getpid())
+        (self.state / "l1-ord.tree").write_text(json.dumps({"l1_id": "l1-ord", "turns_used": 1, "quota_baseline": {}}))
+        self.write_reg("l2-ord", state="RUNNING", parent_id="l1-ord", depth=2, pid=111111, worker_pid=222222)
+        calls = []
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "_signal_and_wait_grace"), \
+                mock.patch.object(mod, "_kill_worker", side_effect=lambda p, *a, **kw: calls.append(p)), \
+                mock.patch.object(mod, "finish"):
+            mod._kill_children("l1-ord", grace_seconds=0.02)
+        self.assertEqual([111111, 222222], calls[:2])
 
-class CoordinatorLifecycleTests(StartTests):
+        calls.clear()
+        self.write_reg("k-ord", state="RUNNING", depth=2, pid=333333, worker_pid=444444)
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "pid_alive", return_value=True), \
+                mock.patch.object(mod, "_signal_and_wait_grace"), \
+                mock.patch.object(mod, "_kill_worker", side_effect=lambda p, *a, **kw: calls.append(p)), \
+                mock.patch.object(mod, "finish"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            mod.main(["kill", "k-ord"])
+        self.assertEqual([333333, 444444], calls[:2])
+
+    def test_reply_detach_compaction_outside_lock_cleanup_and_no_twin_hop(self):
+        mod = load_module()
+        compaction = mod._load_sibling("task_compaction.py")
+        task_tree = mod._load_sibling("task_tree.py")
+        self.write_reg("l1-det", state="RUNNING", pid=os.getpid())
+        self.write_reg("l2-det", worker="gemini", model="gemini-4-hydrogen-low", alias="hydrogen-low",
+                       state="DONE", parent_id="l1-det", depth=2, session="SID-DET",
+                       raw_log=str(self.logs / "l2-det.log"), compaction_warned=True)
+        lock_state = {"held": False}
+        real_tree_lock = task_tree.tree_lock
+
+        @contextlib.contextmanager
+        def tracking_lock(*a, **kw):
+            with real_tree_lock(*a, **kw):
+                lock_state["held"] = True
+                try:
+                    yield
+                finally:
+                    lock_state["held"] = False
+
+        observed_held = []
+        orig_pre = compaction.gemini_pre_reply_compact
+
+        def spy_pre(*a, **kw):
+            observed_held.append(lock_state["held"])
+            return orig_pre(*a, **kw)
+
+        dummy_proc = mock.Mock(pid=os.getpid())
+        with mock.patch.object(task_tree, "tree_lock", side_effect=tracking_lock), \
+                mock.patch.object(compaction, "GEMINI_NATIVE_COMPACT_CONFIRMED", True), \
+                mock.patch.object(compaction, "gemini_pre_reply_compact", side_effect=spy_pre):
+            with mock.patch.object(mod.subprocess, "Popen", return_value=dummy_proc):
+                r = self._run_mod(mod, ["reply", "l2-det", "go", "--detach"],
+                                  {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-det"})
+                self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+                self.assertEqual([], observed_held)
+            with mock.patch.dict(os.environ, dict(self.env, TASK_DEPTH="1", TASK_PARENT_ID="l1-det")):
+                code = mod._cmd_detached_run("l2-det")
+            self.assertEqual(0, code)
+        self.assertEqual("DONE", self.reg("l2-det")["state"])
+        self.assertEqual([False], observed_held)
+        self.assertFalse(self.reg("l2-det")["compaction_warned"])
+        c1 = (self.fake_dir / "compact.1").read_bytes().decode().split("\0")[:-1]
+        c2 = (self.fake_dir / "compact.2").read_bytes().decode().split("\0")[:-1]
+        self.assertEqual(["conversations", "compact", "--yes", "SID-DET"], c1)
+        self.assertEqual(["conversations", "compact", "--delete-backups", "SID-DET"], c2)
+
+        # Rolled-over detached reply must not run twin_hop
+        self.write_reg("l2-det2", worker="gemini", model="gemini-4-hydrogen-low", alias="hydrogen-low",
+                       state="DONE", parent_id="l1-det", depth=2, session="SID-DET2",
+                       raw_log=str(self.logs / "l2-det2.log"), compaction_warned=True)
+        with mock.patch.object(mod, "TWINS", {"hydrogen-low": "luna"}), \
+                mock.patch.object(mod, "twin_hop", side_effect=AssertionError("twin_hop should not run on reply")):
+            with mock.patch.object(mod.subprocess, "Popen", return_value=dummy_proc):
+                r2 = self._run_mod(mod, ["reply", "l2-det2", "roll", "--detach"],
+                                   {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-det"})
+                self.assertEqual(0, r2.returncode, r2.stdout + r2.stderr)
+            with mock.patch.dict(os.environ, dict(self.env, TASK_DEPTH="1", TASK_PARENT_ID="l1-det",
+                                                  FAKE_MODE="quota")):
+                code2 = mod._cmd_detached_run("l2-det2")
+            self.assertEqual(4, code2)
+        self.assertEqual("QUOTA", self.reg("l2-det2")["state"])
+
+    def test_expand_excluded_and_kill_root_group_empty_rows_and_quota_worktree_cleared(self):
+        mod = load_module()
+        rows = [(10, 1, 10, 0.0), (20, 10, 10, 0.0), (30, 20, 30, 0.0), (40, 10, 10, 0.0)]
+        excl, pgids = mod._expand_excluded(rows, [20], root_pid=10)
+        self.assertEqual({20, 30}, excl)
+        self.assertEqual({30}, pgids)
+        with mock.patch.object(mod, "kill_group") as kg:
+            mod._kill_root_group(10, [], excluded={20}, exclude_pgids={})
+            kg.assert_not_called()
+
+        # Rolled-back QUOTA record clears worktree field to None
+        repo = self._init_git_repo("qwt-repo")
+        self.write_reg("l1-qwt", state="RUNNING", worktree=str(repo))
+        with mock.patch.object(mod, "MAX_TREE_TURNS", 0):
+            rq = self._run_mod(mod, ["start", "l2-qwt", self.brief(), "--row", "code", "--write", "--cwd", str(repo)],
+                               {"TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-qwt"})
+        self.assertEqual(4, rq.returncode, rq.stdout + rq.stderr)
+        self.assertIsNone(self.reg("l2-qwt")["worktree"])
+
+        # Foreground brief_path bytes included in _prepare_reply_compaction when .prompt absent
+        compaction = mod._load_sibling("task_compaction.py")
+        big_brief = Path(self.tmp.name) / "big-brief.md"
+        big_brief.write_text("B" * 400)
+        reg_fg = {"id": "fg-brief", "worker": "gemini", "model": "gemini-4-hydrogen-low", "alias": "hydrogen-low",
+                  "cwd": str(self.work), "session": "SID-FG", "raw_log": str(self.logs / "fg-brief.log"),
+                  "brief_path": str(big_brief), "session_log_start": 0, "compaction_warned": False}
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(compaction, "compaction_threshold", return_value=80):
+            start_turn, _, _ = mod._prepare_reply_compaction(reg_fg, "next")
+        self.assertTrue(start_turn)
+
+        # Validation nits: TASK_PARENT_ID path traversal & non-ASCII TASK_PARENT_PID
+        bad_pid = self.task("start", "bad-p", self.brief(), "--row", "code", "--cwd", str(self.work),
+                            TASK_DEPTH="1", TASK_PARENT_ID="../evil")
+        self.assertEqual(2, bad_pid.returncode)
+        self.write_reg("l1-asc", state="RUNNING")
+        asc = self.task("start", "l2-asc", self.brief(), "--row", "search", "--cwd", str(self.work),
+                        TASK_DEPTH="1", TASK_PARENT_ID="l1-asc", TASK_PARENT_PID="\u00b2")
+        self.assertEqual(0, asc.returncode, asc.stdout + asc.stderr)
+        self.assertIsNone(self.reg("l2-asc")["parent_pid"])
+
+
+class CoordinatorLifecycleTests(RunnerCase, _FakeClockMixin):
     def _init_git_repo(self, name="repo"):
         repo = Path(self.tmp.name) / name
         repo.mkdir()
@@ -3489,16 +3619,22 @@ class CoordinatorLifecycleTests(StartTests):
         self.assertIn("w-run | RUNNING", res_any.stdout)
         self.assertIn("w-done | DONE", res_any.stdout)
 
-        # Timeout without --any returns 5
+        # Timeout without --any returns 5 (mocked clock: zero real-time wait)
         out_to = io.StringIO()
         err_to = io.StringIO()
+        fake_mono = [0.0]
+
+        def step_sleep(_secs):
+            fake_mono[0] += 0.3
+
         with mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(mod, "WAIT_POLL_SECONDS", 0.01), \
-                mock.patch.object(mod, "WAIT_HEARTBEAT_SECONDS", 0.02), \
+                mock.patch.object(mod, "WAIT_POLL_SECONDS", 0.3), \
+                mock.patch.object(mod, "WAIT_HEARTBEAT_SECONDS", 0.2), \
+                mock.patch.object(mod.time, "monotonic", side_effect=lambda: fake_mono[0]), \
+                mock.patch.object(mod.time, "sleep", side_effect=step_sleep), \
                 contextlib.redirect_stdout(out_to), \
                 contextlib.redirect_stderr(err_to):
             code_to = mod.main(["wait", "w-run", "--timeout", "1"])
-        # Note: 1s real timeout is short; test heartbeat + completion faster in-process:
         self.assertEqual(5, code_to)
         self.assertIn("waiting (", err_to.getvalue())
         self.assertNotIn("waiting (", out_to.getvalue())
@@ -3692,7 +3828,7 @@ class CoordinatorLifecycleTests(StartTests):
         self.assertEqual("FAIL", self._wait_for_state("l2-b", ("FAIL",))["state"])
         self.assertFalse(mod.pid_alive(gc_b))
 
-        # (c) Early normal exit of L1 kills running L2 without clobbering a child that finishes DONE during grace
+        # (c) Early normal exit of L1 kills running L2 without clobbering a child finishing DONE DURING grace
         l1_wait_c = Path(self.tmp.name) / "l1_c.go"
         p_c = subprocess.Popen(
             [sys.executable, str(SCRIPT), "start", "codex", "l1-c", self.brief(),
@@ -3702,17 +3838,33 @@ class CoordinatorLifecycleTests(StartTests):
         )
         self._wait_for_state("l1-c", ("RUNNING",))
         gc_c1 = spawn_l2("l1-c", "l2-c-slow", "c1", l1_pid=p_c.pid)
-        gc_c2 = spawn_l2("l1-c", "l2-c-fin", "c2", l1_pid=p_c.pid, finish_on_term=True)
-        (self.fake_dir / "done.c2").write_text("go")
-        self._wait_for_state("l2-c-fin", ("DONE",))
+        # Spawn a child process that traps SIGTERM and writes DONE during _kill_children's 2.0s grace window
+        fin_script = (
+            "import json, os, signal, sys, time\n"
+            "reg_path = sys.argv[1]\n"
+            "got_term = [False]\n"
+            "signal.signal(signal.SIGTERM, lambda *a: got_term.__setitem__(0, True))\n"
+            "while not got_term[0]:\n"
+            "    time.sleep(0.02)\n"
+            "time.sleep(0.05)\n"
+            "reg = json.load(open(reg_path))\n"
+            "reg['state'] = 'DONE'\n"
+            "reg['report'] = {'state': 'DONE', 'answer': 'finished in grace'}\n"
+            "reg.pop('pid', None)\n"
+            "open(reg_path, 'w').write(json.dumps(reg))\n"
+        )
+        fin_proc = subprocess.Popen([sys.executable, "-c", fin_script, str(self.state / "l2-c-fin.json")])
+        self.addCleanup(lambda: (fin_proc.kill(), fin_proc.wait()) if fin_proc.poll() is None else None)
+        self.write_reg("l2-c-fin", state="RUNNING", parent_id="l1-c", depth=2, pid=fin_proc.pid)
         l1_wait_c.write_text("go")
         p_c.wait(timeout=10)
+        fin_proc.wait(timeout=5)
         self.assertEqual(0, p_c.returncode)
         self.assertEqual("FAIL", self._wait_for_state("l2-c-slow", ("FAIL",))["state"])
         self.assertEqual("DONE", self.reg("l2-c-fin")["state"])
         self.assertFalse(mod.pid_alive(gc_c1))
 
-        # (d) task kill: multi-ID dedup + idempotent no-op on DONE + depth-1 guard
+        # (d) task kill: multi-ID dedup + idempotent no-op on DONE + depth-1 guard + task kill <l1-id> sync
         self.write_reg("l1-k", state="RUNNING", pid=os.getpid())
         gc_d = spawn_l2("l1-k", "l2-k1", "d", l1_pid=os.getpid())
         self.write_reg("l2-kdone", state="DONE", parent_id="l1-k", depth=2,
@@ -3725,6 +3877,24 @@ class CoordinatorLifecycleTests(StartTests):
         self.assertEqual(1, res_k.stdout.count("l2-k1 | FAIL"))
         self.assertEqual("DONE", self.reg("l2-kdone")["state"])
         self.assertFalse(mod.pid_alive(gc_d))
+
+        # Blocking Finding 1 regression: task kill <l1-id> must not return before L2 + grandchild stop
+        l1_wait_d = Path(self.tmp.name) / "l1_d.go"
+        p_d = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "start", "codex", "l1-ksync", self.brief(),
+             "--model", "sol", "--row", "coordinate", "--cwd", str(self.work)],
+            env=dict(base_env, L1_WAIT_FILE=str(l1_wait_d)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: (p_d.kill(), p_d.wait()) if p_d.poll() is None else None)
+        self._wait_for_state("l1-ksync", ("RUNNING",))
+        gc_ksync = spawn_l2("l1-ksync", "l2-ksync", "ksync", l1_pid=p_d.pid)
+        res_kl1 = self.task("kill", "l1-ksync")
+        self.assertEqual(0, res_kl1.returncode, res_kl1.stdout + res_kl1.stderr)
+        # Immediately on return (no waiting loop), L2 must be FAIL and grandchild dead
+        self.assertEqual("FAIL", self.reg("l2-ksync")["state"])
+        self.assertFalse(mod.pid_alive(gc_ksync))
+        p_d.wait(timeout=10)
 
         # (e) SIGKILL of L1 kills L2 via heartbeat; resumed L1 with newer pid does NOT false-kill
         p_e = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -3755,6 +3925,51 @@ class CoordinatorLifecycleTests(StartTests):
             time.sleep(0.02)
         self.assertFalse(mod.pid_alive(gc_e2))
         self.task("kill", "l2-e")
+
+    def test_concurrent_reply_detach_serializes_under_tree_lock(self):
+        self.write_reg("l1-rep-race", state="RUNNING", pid=os.getpid())
+        gate_dir = Path(self.tmp.name) / "rep-gates"
+        gate_dir.mkdir()
+        fast_bin = Path(self.tmp.name) / "rep-bin"
+        fast_bin.mkdir()
+        (fast_bin / "codex").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, time\n"
+            f"gate_dir = {str(gate_dir)!r}\n"
+            "if os.environ.get('HOLD_REPLY') == '1':\n"
+            "    while not os.path.exists(os.path.join(gate_dir, 'go')):\n"
+            "        time.sleep(0.02)\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'SID-RR'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', "
+            "'text': 'STATE: DONE\\nANSWER: rr ok\\nEVIDENCE: rr:1\\nMISSING:'}}))\n"
+        )
+        (fast_bin / "codex").chmod(0o755)
+        env = {"PATH": str(fast_bin) + os.pathsep + self.env["PATH"],
+               "TASK_DEPTH": "1", "TASK_PARENT_ID": "l1-rep-race", "TASK_PARENT_PID": str(os.getpid())}
+        s_res = self.task("start", "l2-rr", self.brief(), "--row", "search", "--cwd", str(self.work), **env)
+        self.assertEqual(0, s_res.returncode, s_res.stdout + s_res.stderr)
+
+        barrier = threading.Barrier(2)
+        results = []
+
+        def launch():
+            barrier.wait(timeout=5)
+            results.append(self.task("reply", "l2-rr", "concurrent", "--detach",
+                                     **dict(env, HOLD_REPLY="1")))
+
+        try:
+            t1 = threading.Thread(target=launch)
+            t2 = threading.Thread(target=launch)
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+        finally:
+            (gate_dir / "go").write_text("go")
+        self._wait_for_state("l2-rr", ("DONE",))
+        self.assertEqual([0, 2], sorted(r.returncode for r in results),
+                         [(r.returncode, r.stdout, r.stderr) for r in results])
+        self.assertEqual(1, self.reg("l2-rr")["replies"])
 
 
 
