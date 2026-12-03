@@ -5,7 +5,7 @@ description: Delegate a task to a worker (Codex, OpenCode, Gemini, Perch, or Rel
 
 # task: brain + resumable workers
 
-You are the coordinator. Workers (Codex, OpenCode, Gemini, Perch, and Relay) execute through `task`. A worker session is resumable, so a fix is a reply, not a new task.
+You are the top-level coordinator and sole owner of specs/plans, `.progress/` ledgers, worker switches, and user approvals. Workers (Codex, OpenCode, Gemini, Perch, and Relay) execute through `task`; delegate multi-worker execution trees to `--row coordinate` when warranted. A worker session is resumable, so a fix is a reply, not a new task.
 
 `task` is not on PATH: always run it as `~/.claude/scripts/task …` (every `task` below means that path).
 
@@ -14,6 +14,10 @@ You are the coordinator. Workers (Codex, OpenCode, Gemini, Perch, and Relay) exe
 - Delegate: everything else (search across files, code changes, tests, ops, deploys, reviews). One task = one goal with its own done criteria.
 - A bug fix is never a "known 2-line edit", however small the diff: it goes to a worker under **Bug fixes** below.
 - Asked why something was or was not delegated: cite the rule that applied.
+
+### When to use `--row coordinate` vs coordinate in main
+- **Use `--row coordinate`:** implementation of an already-approved spec/plan spanning `>= 3` subtasks (or `>= 2` independent coding modules + diff reviews + integration), multi-directory refactors with module tests, or broad multi-area read-only audits + synthesis.
+- **Coordinate in main directly:** 1–2 task jobs (1 `search`, or 1 `code` + 1 `review`); writing or reviewing specs/plans (`critical`, `cross`); single hard root-cause debugging (`escalate`); prod SSH ops, deployments, migrations, auth/payments (`critical`); or when both `gemini` and `codex` are off (`coordinate` blocks by design; main either dispatches `deepseek` L2s directly or uses Claude mode below).
 
 ## Worker table
 | Row (`--row`) | Work | Gemini | Codex (`--effort` default) | OpenCode |
@@ -32,6 +36,7 @@ You are the coordinator. Workers (Codex, OpenCode, Gemini, Perch, and Relay) exe
 | cross | review of anything Neon wrote: spec, plan, diff from a `critical` or `escalate` task | Carbon low | Sol medium | DeepSeek |
 | critical | write a spec or plan (docs only); risky change: prod, migration, payments, auth | Neon high | Sol high | DeepSeek |
 | escalate | hard bug: async/concurrency, ordering algebra, sync reconciliation; any implementer FAIL | Neon high | Sol high | DeepSeek |
+| coordinate | L1 coordinator: orchestrate `>= 3` L2 subtasks (`--detach`, `task wait`, `--review-of`, merge) | Neon high | Sol high | — (blocked) |
 
 - Gemini effort is in the model name (Hydrogen low/medium/high, Carbon low/high, Neon medium/high). Codex effort comes from the row (the column above); `--effort low|medium|high|xhigh` overrides it. OpenCode has no effort.
 - **Priority with every default worker on:** `search` and `inventory` run **Codex (`Luna low`) → OpenCode (`DeepSeek`) → Gemini (`Hydrogen low`)** (`chatanywhere` last); all other rows run **Gemini → Codex → OpenCode** (`chatanywhere` last where present). A turned-off or out-of-quota worker falls to the next one in its row.
@@ -78,14 +83,14 @@ When `task workers` shows `gemini`, `codex` and `opencode` all off, the Hydrogen
 Same loop limits: a FAIL moves one step up (`haiku-worker` → `sonnet-worker`), then stop and ask. Keep deep debugging off `opus-worker`. Any CLI back on (`task on <cli>`) → the normal table.
 
 ## Run
-Every `task start` / `task reply` is its own Bash call with `run_in_background: true` and `description` = `{cli} - {model short} - {id}` (so `/tasks` shows one named row per worker). Never use shell `&`, `nohup`, `disown` or several workers in one command.
-1. Pick a short kebab-case id. Write the brief from `brief-template.md` to `.task/<id>.md` with the Write tool, then start with a plain `~/.claude/scripts/task start ...`; include its estimated duration. For a `--row` start, first run `~/.claude/scripts/task resolve <row>` and use its output plus ` - <id>` as the Bash description. A non-pinned named start hops when its CLI or model is off: run `task workers` first, or use `--row` with `task resolve`. The Bash description names the worker that will actually run. In any Bash call, `rm`/`cp`/`mv`/redirect targets are literal paths, not `$VAR`. If `start` cannot read the brief, check it exists before retrying.
+Every `task start` / `task reply` from main stays foreground inside its own Bash call with `run_in_background: true` (`--detach` is depth-1 only for L1 coordinators) and `description` = `{cli} - {model short} - {id}` (so `/tasks` shows one named row per worker). Never use shell `&`, `nohup`, `disown` or several workers in one command.
+1. Pick a short kebab-case id. Write the brief from `brief-template.md` (or `skills/task/coordinator-brief-template.md` for `--row coordinate`) to `.task/<id>.md` with the Write tool, then start with a plain `~/.claude/scripts/task start ...`; include its estimated duration. For a `--row` start, first run `~/.claude/scripts/task resolve <row>` (or `task resolve review --review-of <impl-id>` for reviews) and use its output plus ` - <id>` as the Bash description. A non-pinned named start hops when its CLI or model is off: run `task workers` first, or use `--row` with `task resolve`. The Bash description names the worker that will actually run. In any Bash call, `rm`/`cp`/`mv`/redirect targets are literal paths, not `$VAR`. If `start` cannot read the brief, check it exists before retrying.
 2. A foreground start is for an estimated ≤5-minute task (review, SSH check, small fix) only when main has nothing else to do meanwhile. Set the Bash timeout to ≤10 minutes and `task --timeout` below the Bash timeout. Long or parallel tasks stay background.
    Background means the Bash tool with `run_in_background: true`; shell `&` hides the worker from `/tasks` and loses the completion notification. Parallel workers = several Bash calls in the same turn, one per worker.
 3. A retry or escalation uses `<id>-<new model short>` (e.g. `fix-login-crash-neon`). The display name is `{cli} - {model short} - {id}`. Set the Bash tool description to this display name for every `task start` and `task reply` call; for `--row` starts, use the output of `task resolve <row>` plus ` - <id>`. Start with `task start <id> <brief-file> --row search|inventory|code|review|cross|mechanical [--write] [--cwd DIR] [--timeout SEC] [--stall SEC] [--cmd-stall SEC] [--watch PATH ...]`. Or name a worker and model: `task start <cli> <id> <brief-file> --model M [--row ROW] [--pinned]`, where `M` can be a model short name (`luna`, `sol`, `chatanywhere`, `deepseek`, `deepseek-free`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `hydrogen-low`, `hydrogen`, `carbon`, `neon-medium`, `neon`, `sonnet`) or a full model ID. `--pinned` keeps a named model fixed and blocks if it is off. `--write` runs in a git worktree `.worktrees/<id>` where the worker commits; read-only tasks run in the repo.
    Independent tasks (no shared files, no order between them) start in the same turn as parallel background calls; tasks touching the same files run one after another. `gemini` worker tasks (Hydrogen, Sonnet) may run in parallel; if parallel `gemini` runs fail or corrupt each other, set `TASK_AGY_SERIAL=1` to serialize them (waits up to `TASK_LOCK_WAIT`, default 600 s, then FAILs).
-4. Do not poll. On the completion notification run `task status <id>`. Exit codes: `0` DONE, `3` NEED-INPUT, `1` FAIL, `4` QUOTA, `5` RUNNING, `2` usage error. `task list` shows all tasks.
-5. DONE: check the EVIDENCE against the done criteria (`git diff --stat` plus the reviewer's verdict; open a full hunk only where the report is unclear; for a worktree, merge it after review). NEED-INPUT: answer from what you know or ask the user, then `task reply <id> "<answer>"` (background, same session), using the task's display name as the Bash description. A prod-changing plan needs the user's approval before you reply.
+4. Do not poll. On the completion notification run `task status <id>` (for `--row coordinate`, `task status <l1-id>` also checks the L2 tree). Exit codes: `0` DONE, `3` NEED-INPUT, `1` FAIL, `4` QUOTA, `5` RUNNING, `2` usage error. `task list` shows all tasks.
+5. DONE: check the EVIDENCE against the done criteria (`git diff --stat` plus the reviewer's verdict; for `--row coordinate`, read `.progress/reports/<l1-id>.md` + `git diff --stat` before merging `task/<l1-id>`, and run `--row cross` if Neon L1 authored substantive merge-conflict code; open a full hunk only where the report is unclear; for a worktree, merge it after review). NEED-INPUT: answer from what you know or ask the user, then `task reply <id> "<answer>"` (background, same session), using the task's display name as the Bash description. A prod-changing plan needs the user's approval before you reply.
    A `FAIL` beginning `killed: stall` is a watchdog limit, not a model failure; follow **Watchdog limits**.
 
 ## Bug fixes
@@ -144,6 +149,7 @@ Default `--stall`: 180 seconds for Luna and DeepSeek; 300 seconds for Sol, Hydro
 | Flutter/Android build | 3-8m | 15m (first build 25m) |
 | iOS archive | 5-12m | 25m |
 | hard bug (row `escalate`) | 30-100m | 7200 |
+| coordinator (row `coordinate`) | 15–45m | --timeout 3600 (wave sum × 1.5, up to 7200) |
 | deploy restart/migrate | 1-3m | 8m |
 | deploy image build | 5-10m | 20m |
 | long script (sweep/crawl/export) | items × per-item | estimate ×1.5 + `--watch <script log>` (required) |
