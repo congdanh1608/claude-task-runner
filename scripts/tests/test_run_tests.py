@@ -73,3 +73,38 @@ class RunTestsRunnerTests(unittest.TestCase):
         # All 4 slow single-test units must appear before the unchunked BetaTests unit.
         self.assertEqual(unit_names[-1], "sample_pass.BetaTests")
         self.assertEqual(len(unit_names), 5)
+
+    def test_only_selects_named_classes_and_isolates_env(self):
+        proc_alpha = self._run_runner("-p", "sample_pass.py", "--only", "sample_pass.AlphaTests")
+        self.assertEqual(proc_alpha.returncode, 0, proc_alpha.stdout)
+        self.assertIn("Discovered: 2 | Executed: 2 | Failures: 0 | Errors: 0 | Skips: 1", proc_alpha.stdout)
+
+        proc_beta = self._run_runner("-p", "sample_pass.py", "--only", "sample_pass.BetaTests")
+        self.assertEqual(proc_beta.returncode, 0, proc_beta.stdout)
+        self.assertIn("Discovered: 1 | Executed: 1 | Failures: 0 | Errors: 0 | Skips: 0", proc_beta.stdout)
+
+    def test_only_unknown_class_fails_nonzero(self):
+        proc = self._run_runner("-p", "sample_pass.py", "--only", "sample_pass.DoesNotExist")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("sample_pass.DoesNotExist", proc.stdout)
+
+    def test_only_preserves_timing_lane_and_registers_coordinator_lifecycle(self):
+        mod = _load_runner_module()
+        self.assertIn("test_task.CoordinatorLifecycleTests", mod.TIMING_SENSITIVE_CLASSES)
+
+        _, units, failed = mod.discover_units(str(FIXTURE_DIR), pattern="sample_pass.py")
+        self.assertEqual(failed, [])
+        filtered = [(n, t) for n, t in units if mod.unit_class_name(n) == "sample_pass.BetaTests"]
+        self.assertEqual(len(filtered), 1)
+
+        orig_timing = set(mod.TIMING_SENSITIVE_CLASSES)
+        try:
+            mod.TIMING_SENSITIVE_CLASSES.add("sample_pass.BetaTests")
+            results = mod._execute_units(str(RUNNER), str(FIXTURE_DIR), filtered, jobs=2, timeout_sec=30)
+        finally:
+            mod.TIMING_SENSITIVE_CLASSES.clear()
+            mod.TIMING_SENSITIVE_CLASSES.update(orig_timing)
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["passed"], results[0])
+        self.assertEqual(results[0]["run"], 1)

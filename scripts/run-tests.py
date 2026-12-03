@@ -19,6 +19,7 @@ RESULT_MARKER = "__RUN_TESTS_RESULT__:"
 # unit dominates the parallel schedule.
 SLOW_CLASS_CHUNK_SIZES: Dict[str, int] = {
     "test_task.StartTests": 1,
+    "test_task.CoordinatorLifecycleTests": 2,
     "test_task.WorkerSwitchTests": 5,
     "test_task.PerchWorkerTests": 5,
     "test_task.ResolveTests": 3,
@@ -29,6 +30,7 @@ SLOW_CLASS_CHUNK_SIZES: Dict[str, int] = {
 # capped concurrency so CPU contention from other workers does not cause flakes.
 TIMING_SENSITIVE_CLASSES: Set[str] = {
     "test_task.StartTests",
+    "test_task.CoordinatorLifecycleTests",
 }
 
 
@@ -280,6 +282,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("-t", "--top-level-dir", default=None, help="Top-level directory for imports")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="Parallel worker count")
     parser.add_argument("--timeout", type=int, default=600, help="Per-unit timeout in seconds")
+    parser.add_argument("--only", action="append", default=[], help="Run only test units matching module.Class (repeatable)")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("worker_tests", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -292,6 +295,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     jobs = max(1, args.jobs)
     discovered_count, units, failed_cases = discover_units(abs_start, args.pattern, abs_top)
+    if args.only:
+        requested = set(args.only)
+        matched_classes = {unit_class_name(name) for name, _ in units}
+        missing = sorted(requested - matched_classes)
+        if missing:
+            print(
+                "ERROR: --only selector(s) matched no discovered test classes: {}".format(
+                    ", ".join(missing)
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        units = [(name, tids) for name, tids in units if unit_class_name(name) in requested]
+        failed_cases = []
+        discovered_count = sum(len(tids) for _, tids in units)
     print(
         "Discovered {} tests across {} units (workers={})".format(
             discovered_count, len(units) + len(failed_cases), jobs
