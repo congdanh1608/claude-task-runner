@@ -22,33 +22,33 @@ You are the coordinator. Workers (Codex, OpenCode, Gemini, Perch, and Relay) exe
 | search | light chores, read-only: gather the files and facts a brief needs (when that takes more than ~3 reads), triage a long log or a failed task's RAW log, check a screenshot against the spec, check dependency/SDK versions and changelogs, summarize a spec or report | Hydrogen low | Luna low | DeepSeek |
 | inventory | read-only listing with file:line, no reasoning: list settings, find usages, compare two repos, code map | Hydrogen low | Luna low | DeepSeek |
 | mechanical | docs, test cases, deploy notes, changelogs, help/guides, scripts with clear input/output, pattern edits, renames | Hydrogen low | Luna low | DeepSeek |
-| mechanical | write tests for existing code (standalone builds/suites/analyzers go to Luna, below) | Hydrogen low | Luna low | DeepSeek |
+| mechanical | write tests for existing code (standalone builds/suites/analyzers go to row `mechanical`, below) | Hydrogen low | Luna low | DeepSeek |
 | mechanical | deploy, environment setup, multi-branch merges, ops on a server | Hydrogen low | Luna low | DeepSeek |
 | — | `task test <worker> [<worker> ...] [--resume] [--verbose]` checks each named worker once by default; `--resume` adds a second turn, even when its switch is off | Named worker | Named worker | Named worker |
 | code | scoped code with a clear spec, 1–3 files: UI/copy/layout fix at a named spot, small feature, field/endpoint/simple screen | Hydrogen medium | Luna medium | DeepSeek |
 | code | multi-file feature or refactor; work that needs running the app to know it is right | Hydrogen medium | Luna medium | DeepSeek |
 | deep | hard code: many files, debug by running, measuring or reproducing (layout clip, crash), trace a data flow, root cause, feasibility, no test to lean on | Hydrogen high | Luna high | DeepSeek |
-| review | diff review (code), re-review, final branch review | Carbon low | Sol medium | DeepSeek |
-| hard | plan or spec review (a different model from the one that wrote it) | Neon medium | Sol medium | DeepSeek |
-| critical | write a spec or plan (docs only); risky change: prod, migration, payments, auth | Carbon high | Sol high | DeepSeek |
-| escalate | hard bug: async/concurrency, ordering algebra, sync reconciliation; any task Carbon FAILed | Neon high | Sol high | DeepSeek |
+| review | diff review of code written by Hydrogen, Luna or DeepSeek | Neon medium | Sol medium | DeepSeek |
+| cross | review of anything Neon wrote: spec, plan, diff from a `critical` or `escalate` task | Carbon low | Sol medium | DeepSeek |
+| critical | write a spec or plan (docs only); risky change: prod, migration, payments, auth | Neon high | Sol high | DeepSeek |
+| escalate | hard bug: async/concurrency, ordering algebra, sync reconciliation; any implementer FAIL | Neon high | Sol high | DeepSeek |
 
 - Gemini effort is in the model name (Hydrogen low/medium/high, Carbon low/high, Neon medium/high). Codex effort comes from the row (the column above); `--effort low|medium|high|xhigh` overrides it. OpenCode has no effort.
 - **Priority with every default worker on:** `search` and `inventory` run **Codex (`Luna low`) → OpenCode (`DeepSeek`) → Gemini (`Hydrogen low`)** (`chatanywhere` last); all other rows run **Gemini → Codex → OpenCode** (`chatanywhere` last where present). A turned-off or out-of-quota worker falls to the next one in its row.
 - **On FAIL or QUOTA** of a non-pinned task: re-run the same brief on the next enabled CLI in that order (`--model <next alias of the row>`; Codex keeps the row's `--effort`). When no CLI is left, stop and ask the owner. A pinned model never hops.
-- Hydrogen codes (and Hydrogen low handles `search`/`inventory` when Codex and OpenCode are off); Carbon high writes specs and plans and Neon medium reviews them (Carbon low reviews diffs); Neon high takes over when Carbon FAILs; Luna and DeepSeek are the Codex and OpenCode equivalents. Every coding brief ends with a self-check that includes "revert changes outside the brief".
-- Run Carbon in the background and do not wait on it; independent `search`, `inventory`, and DeepSeek tasks can run in parallel with other work.
+- Hydrogen codes (and Hydrogen low handles `search`/`inventory` when Codex and OpenCode are off); Neon high writes specs, plans, and `critical`/`escalate` changes, and Carbon low cross-reviews them (row `cross`); Neon medium reviews diffs written by Hydrogen, Luna or DeepSeek (row `review`); Luna and DeepSeek are the Codex and OpenCode equivalents. Every coding, `critical`, and `escalate` brief ends with a self-check that includes "revert changes outside the brief".
+- Run `review` and `cross` tasks in the background and do not wait on them; independent `search`, `inventory`, and DeepSeek tasks can run in parallel with other work.
 - A DeepSeek task that runs tests or builds keeps the default `--timeout 1800`; never lower it.
 - One brief = one row. Split mixed work: inventory first, then reasoning on its output; data fix and device test apart; BE and FE apart; one task per unrelated bug.
 - When a CLI is off (`task off gemini` / `task on gemini`, same for `codex`, `opencode`):
 
-| Off | Code, deep, review, hard, critical, escalate, mechanical rows run on | Search, inventory |
+| Off | Code, deep, review, cross, critical, escalate, mechanical rows run on | Search, inventory |
 |---|---|---|
 | Gemini | Codex (Luna, Sol), then OpenCode (code: Luna, DeepSeek) | Luna, then DeepSeek |
-| Codex | Gemini (Hydrogen, Carbon, Carbon high, Neon), then OpenCode | DeepSeek, then Hydrogen low |
+| Codex | Gemini (Hydrogen, Carbon, Neon), then OpenCode | DeepSeek, then Hydrogen low |
 | OpenCode | Gemini, then Codex | Luna, then Hydrogen low |
 | Gemini + Codex | OpenCode (DeepSeek) | DeepSeek |
-| Codex + OpenCode | Gemini (Hydrogen, Carbon, Carbon high, Neon) | Hydrogen low |
+| Codex + OpenCode | Gemini (Hydrogen, Carbon, Neon) | Hydrogen low |
 | all three | Claude agents (Claude mode below) | none (or ChatAnywhere if on); ask the user |
 
 - A brief states the contract wherever a value is ambiguous (units, precision, ordering), so review rounds do not oscillate.
@@ -73,16 +73,16 @@ When `task workers` shows `gemini`, `codex` and `opencode` all off, the Hydrogen
 | mechanical: ops, deploy, build, merges, docs, test setup | `task-runner:haiku-worker` |
 | code, deep: normal and hard code, tests, read-only reasoning; escalate | `task-runner:sonnet-worker` |
 | review: review of a diff | `task-runner:sonnet-reviewer` |
-| hard, critical: write or review a spec or plan; risky change | `task-runner:opus-worker` |
+| cross, critical: write or review a spec or plan; risky change | `task-runner:opus-worker` |
 
 Same loop limits: a FAIL moves one step up (`haiku-worker` → `sonnet-worker`), then stop and ask. Keep deep debugging off `opus-worker`. Any CLI back on (`task on <cli>`) → the normal table.
 
 ## Run
 Every `task start` / `task reply` is its own Bash call with `run_in_background: true` and `description` = `{cli} - {model short} - {id}` (so `/tasks` shows one named row per worker). Never use shell `&`, `nohup`, `disown` or several workers in one command.
-1. Pick a short kebab-case id. Write the brief from `brief-template.md` to `.task/<id>.md` with the Write tool, then start with a plain `~/.claude/scripts/task start ...`; include its estimated duration. For a `--row` start, first run `~/.claude/scripts/task resolve <row>` and use its output plus ` - <id>` as the Bash description. In any Bash call, `rm`/`cp`/`mv`/redirect targets are literal paths, not `$VAR`. If `start` cannot read the brief, check it exists before retrying.
+1. Pick a short kebab-case id. Write the brief from `brief-template.md` to `.task/<id>.md` with the Write tool, then start with a plain `~/.claude/scripts/task start ...`; include its estimated duration. For a `--row` start, first run `~/.claude/scripts/task resolve <row>` and use its output plus ` - <id>` as the Bash description. A non-pinned named start hops when its CLI or model is off: run `task workers` first, or use `--row` with `task resolve`. The Bash description names the worker that will actually run. In any Bash call, `rm`/`cp`/`mv`/redirect targets are literal paths, not `$VAR`. If `start` cannot read the brief, check it exists before retrying.
 2. A foreground start is for an estimated ≤5-minute task (review, SSH check, small fix) only when main has nothing else to do meanwhile. Set the Bash timeout to ≤10 minutes and `task --timeout` below the Bash timeout. Long or parallel tasks stay background.
    Background means the Bash tool with `run_in_background: true`; shell `&` hides the worker from `/tasks` and loses the completion notification. Parallel workers = several Bash calls in the same turn, one per worker.
-3. A retry or escalation uses `<id>-<new model short>` (e.g. `fix-login-crash-sol`). The display name is `{cli} - {model short} - {id}`. Set the Bash tool description to this display name for every `task start` and `task reply` call; for `--row` starts, use the output of `task resolve <row>` plus ` - <id>`. Start with `task start <id> <brief-file> --row search|inventory|code|review|hard|mechanical [--write] [--cwd DIR] [--timeout SEC] [--stall SEC] [--cmd-stall SEC] [--watch PATH ...]`. Or name a worker and model: `task start <cli> <id> <brief-file> --model M [--row ROW] [--pinned]`, where `M` can be a model short name (`luna`, `sol`, `chatanywhere`, `deepseek`, `deepseek-free`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `hydrogen-low`, `hydrogen`, `carbon`, `sonnet`) or a full model ID. `--pinned` keeps a named model fixed and blocks if it is off. `--write` runs in a git worktree `.worktrees/<id>` where the worker commits; read-only tasks run in the repo.
+3. A retry or escalation uses `<id>-<new model short>` (e.g. `fix-login-crash-neon`). The display name is `{cli} - {model short} - {id}`. Set the Bash tool description to this display name for every `task start` and `task reply` call; for `--row` starts, use the output of `task resolve <row>` plus ` - <id>`. Start with `task start <id> <brief-file> --row search|inventory|code|review|cross|mechanical [--write] [--cwd DIR] [--timeout SEC] [--stall SEC] [--cmd-stall SEC] [--watch PATH ...]`. Or name a worker and model: `task start <cli> <id> <brief-file> --model M [--row ROW] [--pinned]`, where `M` can be a model short name (`luna`, `sol`, `chatanywhere`, `deepseek`, `deepseek-free`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `hydrogen-low`, `hydrogen`, `carbon`, `neon-medium`, `neon`, `sonnet`) or a full model ID. `--pinned` keeps a named model fixed and blocks if it is off. `--write` runs in a git worktree `.worktrees/<id>` where the worker commits; read-only tasks run in the repo.
    Independent tasks (no shared files, no order between them) start in the same turn as parallel background calls; tasks touching the same files run one after another. `gemini` worker tasks (Hydrogen, Sonnet) may run in parallel; if parallel `gemini` runs fail or corrupt each other, set `TASK_AGY_SERIAL=1` to serialize them (waits up to `TASK_LOCK_WAIT`, default 600 s, then FAILs).
 4. Do not poll. On the completion notification run `task status <id>`. Exit codes: `0` DONE, `3` NEED-INPUT, `1` FAIL, `4` QUOTA, `5` RUNNING, `2` usage error. `task list` shows all tasks.
 5. DONE: check the EVIDENCE against the done criteria (`git diff --stat` plus the reviewer's verdict; open a full hunk only where the report is unclear; for a worktree, merge it after review). NEED-INPUT: answer from what you know or ask the user, then `task reply <id> "<answer>"` (background, same session), using the task's display name as the Bash description. A prod-changing plan needs the user's approval before you reply.
@@ -91,14 +91,14 @@ Every `task start` / `task reply` is its own Bash call with `run_in_background: 
 ## Bug fixes
 1. Investigate: read-only worker by the table (row `code`; row `escalate` for hard bugs). End the report with a `FIX TASK:` section: the failing test to write, the one change to make, the verify command.
 2. Fix: a new `--write` task (Hydrogen, row `mechanical` when the `FIX TASK` is bounded, else row `code`) built from that section. Done criteria: the test fails on the old code (output quoted), the fix, the test passes, related tests pass.
-3. Review: Carbon on the diff (`--row review`); for a risky fix use row `critical` instead. Docs and changelog updates go in the same fix task.
+3. Review: review the diff with row `review` when Hydrogen/Luna/DeepSeek wrote it, with row `cross` when Neon wrote it (spec, plan, or a `critical`/`escalate` diff). Docs and changelog updates go in the same fix task.
 A bug that truly cannot be tested (pure native or visual): the fix brief says so and names the manual check for the user.
 
 ## Builds, tests, emulator
-- Standalone builds, suites, analyzers and "does it build?" checks go to Luna (`--model luna --row code`). An implementation task stays with its assigned Hydrogen (or fallback) worker, which runs relevant tests/analyzers as done criteria. Deploys and ops go to Luna (`--model luna --row code --effort low`).
+- Standalone builds, suites, analyzers, "does it build?" checks, deploys and ops go to row `mechanical` (Luna low when Codex is on). An implementation task stays with its assigned Hydrogen (or fallback) worker, which runs relevant tests/analyzers as done criteria.
 - Production SSH may run on any worker on the owner's own paid accounts (Codex, Gemini, OpenCode paid models, Claude mode), including a normal row start when the brief names the SSH check. It never runs on third-party gateway or free workers: `perch-deepseek`, `deepseek-free`, `relay-*`, `chatanywhere`. Pick the worker by the usual table (an ssh check is a short `code` row task; Codex Luna is the default for ops and deploys). Workers may use a documented SSH alias (credential use, never inspection/printing). SSH briefs name the host/alias, purpose, permitted actions and needed non-secret output fields; bound output by bytes and lines. A permission denial is a blocker, never a reason to copy keys or switch provider.
 - The brief says: on a build or test failure, read the error and fix it within the brief's scope, at most 2 attempts; still failing → stop with FAIL, the error excerpt (≤30 lines) and a root-cause hypothesis.
-- That FAIL escalates to Carbon with a new id (`<id>-carbon`), then Neon high (`<id>-neon`, row `escalate`) if Carbon also fails, read-only first: the brief carries the excerpt and hypothesis. Main reads the investigator's conclusion, not the logs, then decides the fix task. A FAIL after Neon moves to Sol `high`, then DeepSeek; no model left → stop and ask the user.
+- That FAIL escalates to Neon high (`<id>-neon`, row `escalate`), read-only first: the brief carries the excerpt and hypothesis. Main reads the investigator's conclusion, not the logs, then decides the fix task. A FAIL after Neon moves to Sol `high`, then DeepSeek; no model left → stop and ask the user.
 
 Plugin paths in briefs: resolve the newest cached version first (`ls -d ~/.claude/plugins/cache/<marketplace>/<plugin>/*/ | sort -V | tail -1`) and write the full path; old versions stay in the cache.
 
@@ -110,7 +110,7 @@ Plugin paths in briefs: resolve the newest cached version first (`ls -d ~/.claud
 
 ## Cheaper loops, same reviews
 - Implementer brief ends with a self-check before reporting DONE: run the tests, tick every spec item, read its own `git diff`, fix what it finds. Missing self-check evidence on a code diff goes in the review brief, never a reply. For docs/test-case tasks without review, request missing substantive verification in one reply; accept equivalent self-check evidence.
-- Review after the self-check: docs, notes and test cases only → the self-check is enough, main checks `git diff --stat`; every code diff → Carbon (`<id>-review`, `--row review`).
+- Review after the self-check: docs, notes and test cases only → the self-check is enough, main checks `git diff --stat`; every code diff → review the diff with row `review` (`<id>-review`) when Hydrogen/Luna/DeepSeek wrote it, with row `cross` (`<id>-cross`) when Neon wrote it (spec, plan, or a `critical`/`escalate` diff).
 - Review brief carries the `base..HEAD` range, the spec/plan path and the changed-file list, so the reviewer does not explore the repo.
 - Fix and re-review rounds continue the same session: `task reply <impl-id> "<findings>"` for the fix, `task reply <review-id> "fixed in <sha>, re-check"` for the re-review. A new task id only after the reply limit. Claude mode: `SendMessage` to the same agent instead of a new `Agent`.
 Main stays thin: hand artifacts over as file paths, read reports not diffs, never write the code itself.
@@ -119,9 +119,9 @@ Main stays thin: hand artifacts over as file paths, read reports not diffs, neve
 
 ## Limits
 - At most 2 `task reply` per task.
-- FAIL: except for `killed: stall` below, escalate once with a NEW id (`<id>-<new model short>`, e.g. `fix-login-crash-neon`): the next CLI in row order (code/mechanical/deep: Hydrogen → Luna → DeepSeek; search/inventory: Luna → DeepSeek → Hydrogen low; review: Carbon → Neon high, then Sol `high`, then DeepSeek). The new brief carries the error and the evidence. A second FAIL: stop and tell the user.
+- FAIL: except for `killed: stall` below, escalate once with a NEW id (`<id>-<new model short>`, e.g. `fix-login-crash-neon`): the next CLI in row order (code/mechanical/deep: Hydrogen → Luna → DeepSeek; search/inventory: Luna → DeepSeek → Hydrogen low; implementer build/test FAIL: Neon high (`<id>-neon`, row `escalate`) → Sol `high` → DeepSeek; review FAIL: Neon medium → Sol `medium` → DeepSeek; cross FAIL: Carbon low → Sol `medium` → DeepSeek). The new brief carries the error and the evidence. A second FAIL: stop and tell the user.
 - QUOTA: stop and ask the user with options (check `task quota` first), never switch on your own: **A** another CLI still has quota → `task off <this one>` and rerun the brief; **B** all out → `task off` all three and rerun on the matching Claude agent; **C** pause until the reset (time from `task quota`).
-- Switches: `task workers` lists model and CLI state; `task off <name>` and `task on <name>` persist it for any CLI (`codex`, `opencode`, `gemini`, `perch`, `relay`) or model alias (`luna`, `sol`, `chatanywhere`, `deepseek-free`, `deepseek`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `hydrogen-low`, `hydrogen`, `carbon`, `sonnet`). Turning a CLI off disables all its models. Off models follow the row order; all-off and pinned-off starts block.
+- Switches: `task workers` lists model and CLI state; `task off <name>` and `task on <name>` persist it for any CLI (`codex`, `opencode`, `gemini`, `perch`, `relay`) or model alias (`luna`, `sol`, `chatanywhere`, `deepseek-free`, `deepseek`, `perch-deepseek`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `hydrogen-low`, `hydrogen`, `carbon`, `neon-medium`, `neon`, `sonnet`). Turning a CLI off disables all its models. Off models follow the row order; all-off and pinned-off starts block.
 - Never re-dispatch work whose result you have not read.
 
 ## Briefs
@@ -132,7 +132,7 @@ Main stays thin: hand artifacts over as file paths, read reports not diffs, neve
 
 Every brief states an estimated duration. For commands over 2 minutes, write output to a log passed with repeatable `--watch` and print progress at least every 60 seconds.
 
-Default `--stall`: 180 seconds for Luna and DeepSeek; 300 seconds for Sol, Hydrogen (including Hydrogen low/high) and Carbon; 900 seconds for Perch. Start timeout defaults to 1800 seconds; reply timeout defaults to half the start timeout. An active command gets `--cmd-stall 1800` seconds without CPU, child, file, or watched-log activity before it is killed.
+Default `--stall`: 180 seconds for Luna and DeepSeek; 300 seconds for Sol, Hydrogen (including Hydrogen low/high), Carbon (low/high), and Neon (medium/high); 900 seconds for Perch. Start timeout defaults to 1800 seconds; reply timeout defaults to half the start timeout. An active command gets `--cmd-stall 1800` seconds without CPU, child, file, or watched-log activity before it is killed.
 
 | Task | normal | `--timeout` |
 |---|---:|---:|

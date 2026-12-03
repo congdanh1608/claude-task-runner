@@ -66,26 +66,27 @@ ROWS = {
     "code": ["hydrogen", "luna", "deepseek", "chatanywhere"],
     # Hard code (many files, debug without a test): Hydrogen high.
     "deep": ["hydrogen-high", "luna", "deepseek", "chatanywhere"],
-    "review": ["carbon", "sol", "luna", "deepseek"],
-    # Spec/plan review: Neon medium, a different model from Carbon high that wrote the spec/plan.
-    "hard": ["neon-medium", "sol", "luna", "deepseek"],
-    # Risky changes and hard bugs: Carbon high, Sol high (pass --effort high), DeepSeek.
-    "critical": ["carbon-high", "sol", "deepseek"],
-    # Hard bugs and any Carbon FAIL: Neon high (costly, so never a default), then Sol, DeepSeek.
+    "review": ["neon-medium", "sol", "luna", "deepseek"],
+    # Review of anything Neon wrote (spec, plan, diff from a critical/escalate task): Carbon low.
+    "cross": ["carbon", "sol", "luna", "deepseek"],
+    # Spec/plan writing and risky changes: Neon high, Sol high (pass --effort high), DeepSeek.
+    "critical": ["neon", "sol", "deepseek"],
+    # Hard bugs and any implementer FAIL: Neon high (costly, so never a default), then Sol, DeepSeek.
     "escalate": ["neon", "sol", "deepseek"],
 }
+ROW_ALIASES = {"hard": "cross"}
 # Codex reasoning effort per row when --effort is not given (Gemini effort lives in the model name).
 ROW_EFFORT = {"search": "low", "inventory": "low", "mechanical": "low", "code": "medium", "deep": "high",
-              "review": "medium", "hard": "medium", "critical": "high", "escalate": "high"}
+              "review": "medium", "cross": "medium", "critical": "high", "escalate": "high"}
 # chatanywhere: Luna on the ChatAnywhere free key through the Codex CLI (provider via -c), tail of rows.
 CHATANYWHERE = "chatanywhere"
 CHATANYWHERE_URL = "https://api.chatanywhere.org/v1"
 CHATANYWHERE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._/-]*)?$")
 CHATANYWHERE_QUOTA_FILE = "task-chatanywhere-quota.json"
 TWINS = {"deepseek-free": "deepseek"}
-OWNER_ONLY = ("flash", "deepseek-free", "sonnet", "perch-deepseek", "relay-sonnet", "relay-haiku", "relay-opus")
-ROW_OF_ALIAS = {"flash": "search", "luna": "code", "sol": "hard", "deepseek": "mechanical",
-                "hydrogen": "code", "hydrogen-low": "mechanical", "hydrogen-high": "deep", "carbon": "review", "neon-medium": "hard", "carbon-high": "critical", "neon": "escalate",
+OWNER_ONLY = ("flash", "deepseek-free", "carbon-high", "sonnet", "perch-deepseek", "relay-sonnet", "relay-haiku", "relay-opus")
+ROW_OF_ALIAS = {"flash": "search", "luna": "code", "sol": "cross", "deepseek": "mechanical",
+                "hydrogen": "code", "hydrogen-low": "mechanical", "hydrogen-high": "deep", "carbon": "cross", "neon-medium": "review", "carbon-high": "cross", "neon": "escalate",
                 "chatanywhere": "code",
                 "deepseek-free": "mechanical", "perch-deepseek": "mechanical", "sonnet": "code",
                 "relay-sonnet": "mechanical", "relay-haiku": "mechanical", "relay-opus": "mechanical"}
@@ -264,8 +265,14 @@ def mark_quota_blocked(alias):
         pass
 
 
+def normalize_row(row):
+    """Map legacy row aliases (such as 'hard') to their canonical row name."""
+    return ROW_ALIASES.get(row, row)
+
+
 def resolve_row(row, preferred=None, state=None):
     """Choose the first enabled row candidate, preserving start's fallback order."""
+    row = normalize_row(row)
     state = worker_switches() if state is None else state
     alias = preferred or ROWS[row][0]
     if not model_on(alias, state) or quota_blocked(alias):
@@ -1596,7 +1603,7 @@ def cmd_start(args):
     if explicit_model in MODELS and alias == explicit_model:
         explicit_model = MODELS[alias][1]
     if args.row:
-        row = args.row
+        row = normalize_row(args.row)
     elif alias:
         row = ROW_OF_ALIAS[alias]
     elif worker:
@@ -1947,7 +1954,7 @@ def build_parser():
     start.add_argument("--model")
     start.add_argument("--effort", choices=("low", "medium", "high", "xhigh"),
                        help="Codex reasoning effort for this task; default is the row's (ROW_EFFORT)")
-    start.add_argument("--row", choices=sorted(ROWS))
+    start.add_argument("--row", type=normalize_row, choices=sorted(ROWS))
     start.add_argument("--pinned", action="store_true")
     start.add_argument("--write", action="store_true", help="work in a new worktree on branch task/<id>")
     start.add_argument("--cwd")
@@ -1956,7 +1963,7 @@ def build_parser():
     start.add_argument("--cmd-stall", type=int, default=1800)
     start.add_argument("--watch", action="append", default=[])
     resolve = sub.add_parser("resolve", help="resolve the enabled CLI and model for a row")
-    resolve.add_argument("row", choices=sorted(ROWS))
+    resolve.add_argument("row", type=normalize_row, choices=sorted(ROWS))
     reply = sub.add_parser("reply", help="send a follow-up message to the worker session")
     reply.add_argument("id")
     reply.add_argument("message")

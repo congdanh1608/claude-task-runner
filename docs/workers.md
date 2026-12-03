@@ -48,10 +48,10 @@ task test <worker> [<worker> ...] [--resume] [--verbose]
 - **`gemini`** (CLI: `agy`):
   - `flash` (`gemini-3.8-flash-high` for `inventory` / `gemini-3.8-flash-medium` for `search`): Documentation, search, repo inventory, read-only chores.
   - `hydrogen` (`gemini-4-hydrogen-medium`): Code changes, small features; `hydrogen-low` for docs, ops, renames; `hydrogen-high` for hard code (row `deep`).
-  - `carbon` (`gemini-4-carbon-low`): Code diff reviews and final branch reviews.
-  - `carbon-high` (`gemini-4-carbon-high`): Writing specs and plans, risky changes (row `critical`).
-  - `neon-medium` (`gemini-4-neon-medium`): Spec and plan review (row `hard`).
-  - `neon` (`gemini-4-neon-high`): Hard bugs and Carbon FAIL escalation (row `escalate`); costly.
+  - `carbon` (`gemini-4-carbon-low`): Cross-reviews of anything Neon wrote (specs, plans, `critical`/`escalate` diffs; row `cross`).
+  - `carbon-high` (`gemini-4-carbon-high`): Pinned-only model on Gemini (sits in no row).
+  - `neon-medium` (`gemini-4-neon-medium`): Code diff reviews for Hydrogen, Luna, or DeepSeek (row `review`).
+  - `neon` (`gemini-4-neon-high`): Spec/plan writing and risky changes (row `critical`), hard bugs and implementer FAIL escalation (row `escalate`); costly.
   - `sonnet` (`claude-sonnet-5-5-medium`): Pinned-only model on Gemini.
 - **`codex`** (CLI: `codex`):
   - `luna` (`gpt-6-luna`): Standalone builds, test suites, multi-branch merges, ops, deployments.
@@ -66,10 +66,10 @@ When all workers are turned on, the default dispatch priority across task rows i
 
 When one or more CLIs are turned off:
 
-| Turned Off | Code, Review, Hard, Mechanical Rows Run On | Search, Inventory Rows Run On |
+| Turned Off | Code, Review, Cross, Mechanical Rows Run On | Search, Inventory Rows Run On |
 |---|---|---|
 | Gemini | Codex (Luna, Sol), then OpenCode (code: Luna, DeepSeek) | Luna, then DeepSeek |
-| Codex | Gemini (Hydrogen low/medium/high, Carbon low/high, Neon medium/high), then OpenCode | Flash |
+| Codex | Gemini (Hydrogen low/medium/high, Carbon, Neon medium/high), then OpenCode | Flash |
 | OpenCode | Gemini, then Codex | Flash |
 | Gemini + Codex | OpenCode (DeepSeek) | DeepSeek |
 | All three | Claude subagents (if configured) | Ask user |
@@ -101,7 +101,7 @@ The following workers are optional or run only when explicitly named (`--pinned`
 
 ### `chatanywhere`
 - Luna (`gpt-6-luna`) running via Codex CLI with ChatAnywhere free key credentials.
-- Serves as the tail fallback worker for `search`, `inventory`, `mechanical`, and `code` rows (never `hard`).
+- Serves as the tail fallback worker for `search`, `inventory`, `mechanical`, and `code` rows (never `review` or `cross`).
 - Controlled by its own independent switch (`task on chatanywhere` / `task off chatanywhere`), independent of the `codex` CLI switch.
 - Credentials are read from macOS Keychain item `task-chatanywhere-key` or from the command configured in `TASK_CHATANYWHERE_KEY_CMD`.
 - Rate limits: 100 requests/day and 50k points/week. On quota limit, it is skipped for the remainder of the UTC day.

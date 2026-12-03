@@ -70,7 +70,7 @@ Start a new task in the foreground and wait for the worker to exit.
 ```text
 task start [<worker>] <id> <brief-file>
   [--model MODEL] [--effort {low,medium,high,xhigh}]
-  [--row {code,hard,inventory,mechanical,review,search}]
+  [--row {code,cross,inventory,mechanical,review,search}]
   [--pinned] [--write] [--cwd CWD]
   [--timeout TIMEOUT] [--stall STALL] [--cmd-stall CMD_STALL]
   [--watch WATCH]
@@ -84,7 +84,7 @@ You can invoke `start` in two forms:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--row` | Derived from `--model` or `<worker>` | Task row (`code`, `deep`, `critical`, `escalate`, `hard`, `inventory`, `mechanical`, `review`, `search`). Required when neither `<worker>` nor `--model` is given. |
+| `--row` | Derived from `--model` or `<worker>` | Task row (`code`, `cross`, `deep`, `critical`, `escalate`, `inventory`, `mechanical`, `review`, `search`). Required when neither `<worker>` nor `--model` is given. |
 | `--model` | Resolved from `--row` or `<worker>` | Model alias (e.g. `luna`, `sol`, `flash`, `hydrogen`, `carbon`, `hydrogen-low`, `hydrogen-high`, `carbon-high`, `neon`, `neon-medium`, `deepseek`, `deepseek-free`, `chatanywhere`, `perch-deepseek`, `sonnet`, `relay-sonnet`, `relay-haiku`, `relay-opus`) or full model ID. |
 | `--effort` | Row default for Codex (see docs/models.md); none for Gemini and OpenCode | Codex reasoning effort: `low`, `medium`, `high`, or `xhigh`. Gemini effort is part of the model alias. |
 | `--pinned` | `false` | Disable fallback; fail with exit code `2` if the requested worker/model is off. Requires both `<worker>` and `--model`. Required for `perch-deepseek` and `relay-*`. |
@@ -189,7 +189,7 @@ Show which worker CLI and model alias would be selected for a given row based on
 **Syntax**
 
 ```text
-task resolve {code,hard,inventory,mechanical,review,search}
+task resolve {code,cross,inventory,mechanical,review,search}
 ```
 
 **Example**

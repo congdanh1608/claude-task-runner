@@ -456,8 +456,8 @@ class ResolveTests(RunnerCase):
                               ("inventory", "codex - luna"),
                               ("mechanical", "gemini - hydrogen-low"),
                               ("code", "gemini - hydrogen"),
-                              ("review", "gemini - carbon"),
-                              ("hard", "gemini - neon-medium")):
+                              ("review", "gemini - neon-medium"),
+                              ("cross", "gemini - carbon")):
             with self.subTest(row=row):
                 result = self.task("resolve", row)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -520,9 +520,18 @@ class ResolveTests(RunnerCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "opencode - deepseek\n")
 
+    def test_resolve_hard_aliases_to_cross(self):
+        mod = load_module()
+        self.assertNotIn("hard", mod.ROWS)
+        res_hard = self.task("resolve", "hard")
+        res_cross = self.task("resolve", "cross")
+        self.assertEqual(res_hard.returncode, 0, res_hard.stdout + res_hard.stderr)
+        self.assertEqual(res_hard.stdout, res_cross.stdout)
+        self.assertEqual(mod.resolve_row("hard"), mod.resolve_row("cross"))
+
     def test_priority_with_everything_on_is_gemini_codex_opencode(self):
         mod = load_module()
-        for row in ("mechanical", "code", "review", "hard"):
+        for row in ("mechanical", "code", "review", "cross"):
             names = mod.ROWS[row]
             clis = [mod.MODELS[name][0] for name in names]
             self.assertEqual("gemini", clis[0], row)
@@ -530,7 +539,18 @@ class ResolveTests(RunnerCase):
             self.assertLess(clis.index("codex"), clis.index("opencode"), row)
         self.assertEqual(["luna", "deepseek", "hydrogen-low", "chatanywhere"], mod.ROWS["search"])
         self.assertEqual(["luna", "deepseek", "hydrogen-low", "chatanywhere"], mod.ROWS["inventory"])
-        self.assertEqual(["carbon", "sol", "luna", "deepseek"], mod.ROWS["review"])
+        self.assertEqual(["neon-medium", "sol", "luna", "deepseek"], mod.ROWS["review"])
+        self.assertEqual(["carbon", "sol", "luna", "deepseek"], mod.ROWS["cross"])
+        self.assertEqual(["neon", "sol", "deepseek"], mod.ROWS["critical"])
+        self.assertEqual("medium", mod.ROW_EFFORT["cross"])
+        self.assertEqual("review", mod.ROW_OF_ALIAS["neon-medium"])
+        self.assertEqual("cross", mod.ROW_OF_ALIAS["carbon"])
+        self.assertEqual("cross", mod.ROW_OF_ALIAS["sol"])
+        self.assertEqual("cross", mod.ROW_OF_ALIAS["carbon-high"])
+        for row, aliases in mod.ROWS.items():
+            self.assertNotIn("carbon-high", aliases, row)
+        self.assertIn("carbon-high", mod.MODELS)
+        self.assertIn("carbon-high", mod.OWNER_ONLY)
         self.assertNotIn("argon", mod.MODELS)
         self.assertEqual("claude-sonnet-5-5-medium", mod.MODELS["sonnet"][1])
         self.assertEqual({"hydrogen": "gemini-4-hydrogen-medium", "carbon": "gemini-4-carbon-low"},
@@ -667,8 +687,8 @@ class WorkerSwitchTests(RunnerCase):
     def test_fallback_rows_and_skip_two_off_entries(self):
         cases = [("search", "luna", "deepseek", "opencode-go/deepseek-v4.1-flash"),
                  ("code", "hydrogen", "luna", "gpt-6-luna"),
-                 ("review", "carbon", "sol", "gpt-6.1-sol"),
-                 ("hard", "neon-medium", "sol", "gpt-6.1-sol"),
+                 ("review", "neon-medium", "sol", "gpt-6.1-sol"),
+                 ("cross", "carbon", "sol", "gpt-6.1-sol"),
                  ("mechanical", "hydrogen-low", "luna", "gpt-6-luna")]
         for index, (row, disabled, chosen, model) in enumerate(cases):
             with self.subTest(row=row):
@@ -772,10 +792,23 @@ class WorkerSwitchTests(RunnerCase):
         all_off = self.task("start", "blocked", self.brief(), "--row", "search", "--cwd", str(self.work))
         self.assertEqual(all_off.returncode, 2)
         self.assertIn("BLOCKED: all workers for row search are off", all_off.stdout)
-        pinned = self.task("start", "codex", "pinned", self.brief(), "--row", "hard",
+        pinned = self.task("start", "codex", "pinned", self.brief(), "--row", "cross",
                            "--model", "gpt-6.1-sol", "--pinned", "--cwd", str(self.work))
         self.assertEqual(pinned.returncode, 2)
         self.assertIn("BLOCKED: gpt-6.1-sol is off (explicitly named); ask the user", pinned.stdout)
+
+    def test_row_hard_alias_accepts_pinned_carbon(self):
+        res = self.task("start", "gemini", "hard-carbon", self.brief(), "--row", "hard",
+                        "--model", "carbon", "--pinned", "--cwd", str(self.work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.reg("hard-carbon")["row"], "cross")
+        self.assertEqual(self.reg("hard-carbon")["alias"], "carbon")
+
+    def test_pinned_carbon_high_starts_without_row(self):
+        res = self.start("gemini", "pinned-carbon-high", "--model", "carbon-high", "--pinned")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.reg("pinned-carbon-high")["alias"], "carbon-high")
+        self.assertEqual(self.reg("pinned-carbon-high")["model"], "gemini-4-carbon-high")
 
     def test_whole_cli_off_applies_even_if_model_on(self):
         self.switches("gemini", "codex")
@@ -1480,7 +1513,7 @@ class DeepseekTwinTests(RunnerCase):
         self.assertFalse((self.fake_dir / "argv.2").exists())
 
     def test_default_rows_never_pick_free(self):
-        for row in ("search", "inventory", "code", "hard", "mechanical"):
+        for row in ("search", "inventory", "code", "cross", "mechanical"):
             res = self.task("start", "row-" + row, self.brief(), "--row", row, "--cwd", str(self.work))
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertNotEqual(self.reg("row-" + row)["alias"], "deepseek-free", row)
@@ -2224,7 +2257,7 @@ class ChatAnywhereWorkerTests(RunnerCase):
         self.assertEqual("code", mod.ROW_OF_ALIAS["chatanywhere"])
         for row in ("code", "mechanical", "search", "inventory"):
             self.assertEqual("chatanywhere", mod.ROWS[row][-1], row)
-        self.assertNotIn("chatanywhere", mod.ROWS["hard"])
+        self.assertNotIn("chatanywhere", mod.ROWS["cross"])
         self.assertEqual("luna", mod.model_alias("codex", "gpt-6-luna"))
 
     def test_start_uses_provider_flags_and_key_only_in_child_env(self):
