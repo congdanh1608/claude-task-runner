@@ -70,8 +70,9 @@ Start a new task in the foreground and wait for the worker to exit.
 ```text
 task start [<worker>] <id> <brief-file>
   [--model MODEL] [--effort {low,medium,high,xhigh}]
-  [--row {code,cross,inventory,mechanical,review,search}]
+  [--row {code,coordinate,critical,cross,deep,escalate,inventory,mechanical,review,search}]
   [--pinned] [--write] [--cwd CWD]
+  [--detach] [--review-of IMPL_ID]
   [--timeout TIMEOUT] [--stall STALL] [--cmd-stall CMD_STALL]
   [--watch WATCH]
 ```
@@ -84,13 +85,15 @@ You can invoke `start` in two forms:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--row` | Derived from `--model` or `<worker>` | Task row (`code`, `cross`, `deep`, `critical`, `escalate`, `inventory`, `mechanical`, `review`, `search`). Required when neither `<worker>` nor `--model` is given. |
-| `--model` | Resolved from `--row` or `<worker>` | Model alias (e.g. `luna`, `sol`, `flash`, `hydrogen`, `carbon`, `hydrogen-low`, `hydrogen-high`, `carbon-high`, `neon`, `neon-medium`, `deepseek`, `deepseek-free`, `chatanywhere`, `perch-deepseek`, `sonnet`, `relay-sonnet`, `relay-haiku`, `relay-opus`) or full model ID. |
+| `--row` | Derived from `--model` or `<worker>` | Task row (`code`, `coordinate`, `critical`, `cross`, `deep`, `escalate`, `inventory`, `mechanical`, `review`, `search`). Required when neither `<worker>` nor `--model` is given. |
+| `--model` | Resolved from `--row` or `<worker>` | Model alias (e.g. `luna`, `sol`, `hydrogen`, `carbon`, `hydrogen-low`, `hydrogen-high`, `carbon-high`, `neon`, `neon-medium`, `deepseek`, `deepseek-free`, `chatanywhere`, `perch-deepseek`, `sonnet`, `relay-sonnet`, `relay-haiku`, `relay-opus`) or full model ID. |
 | `--effort` | Row default for Codex (see docs/models.md); none for Gemini and OpenCode | Codex reasoning effort: `low`, `medium`, `high`, or `xhigh`. Gemini effort is part of the model alias. |
 | `--pinned` | `false` | Disable fallback; fail with exit code `2` if the requested worker/model is off. Requires both `<worker>` and `--model`. Required for `perch-deepseek` and `relay-*`. |
 | `--write` | `false` | Create a new git worktree at `<repo>/.worktrees/<id>` on branch `task/<id>`. Requires `--cwd` (or current directory) to be inside a git repository. |
 | `--cwd` | Current directory | Working directory for the worker. |
-| `--timeout` | `1800` | Maximum run duration in seconds (positive integer). |
+| `--detach` | `false` | Depth-1 only (`TASK_DEPTH == 1`): spawn a detached L2 child under the L1 coordinator tree (`MAX_CONCURRENT_L2 = 4`, `MAX_TREE_TURNS = 12`, `20%` quota floor / `15%` delta). |
+| `--review-of` | `None` | Cross-model review target `<impl-id>`: selects a reviewer whose `MODEL_FAMILY` differs from `<impl-id>`. |
+| `--timeout` | `3600` (`coordinate`), `1800` (others) | Maximum run duration in seconds (positive integer). |
 | `--stall` | Per-alias (`180`, `300`, or `900`) | Seconds without output/watch-file activity before killing the worker (`900` for `perch-deepseek`; `300` for `sol`, `chatanywhere`, `hydrogen`, `carbon`, `carbon-high`, `relay-*`; `180` for others). |
 | `--cmd-stall` | `1800` | Watchdog threshold in seconds for a stalled command/subprocess (positive integer). |
 | `--watch` | `[]` | File path to monitor for activity to reset the stall timer. May be passed multiple times; relative paths resolve against the work directory. |
@@ -109,7 +112,7 @@ Prints `<worker> - <alias> - <id> | <STATE>` followed by `FALLBACK:` (if switche
 
 ### `task reply`
 
-Send a follow-up message to an existing worker session (maximum 2 replies per task).
+Send a follow-up message to an existing worker session (maximum 2 replies per task). Pass `--detach` at depth-1 only to resume an L2 child asynchronously.
 
 **Syntax**
 
@@ -140,7 +143,7 @@ Prints the updated status block (same format as `task start`) and exits with the
 
 ### `task status`
 
-Print a task's current state, report fields, timing (when available), and raw log path.
+Print a task's current state, report fields, `CHILDREN:` / `PARENT:` tree links (when part of a coordinator tree), timing (when available), and raw log path.
 
 **Syntax**
 
@@ -182,7 +185,29 @@ Prints one line per task: `<worker> - <alias> - <id> | <STATE> | <updated-utc-ti
 
 ---
 
+### `task wait`
+
+```text
+task wait <id> [<id> ...] [--any] [--timeout TIMEOUT]
+```
+
+Block until all (or `--any`) listed detached L2 tasks finish, then print status summaries and exit with the aggregated state.
+
+### `task kill`
+
+```text
+task kill <id> [<id> ...]
+```
+
+Terminate one or more running tasks (and any detached L2 children).
+
 ### `task resolve`
+
+```text
+task resolve <row> [--review-of IMPL_ID]
+```
+
+Resolve `<row>` (including `task resolve <row> --review-of <impl-id>`) to `{cli} - {model}`.
 
 Show which worker CLI and model alias would be selected for a given row based on current switches and quota state.
 
@@ -284,7 +309,7 @@ Run a quick smoke test against one or more named workers in an isolated temporar
 task test <worker> [<worker> ...] [--resume] [--verbose]
 ```
 
-Valid `<worker>` names: `luna`, `sol`, `chatanywhere`, `flash`, `hydrogen`, `carbon`, `carbon-high`, `sonnet`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay`.
+Valid `<worker>` names: `luna`, `sol`, `chatanywhere`, `hydrogen-low`, `hydrogen`, `hydrogen-high`, `carbon`, `carbon-high`, `neon-medium`, `neon`, `sonnet`, `deepseek`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay`.
 
 **Flags**
 
@@ -296,7 +321,7 @@ Valid `<worker>` names: `luna`, `sol`, `chatanywhere`, `flash`, `hydrogen`, `car
 **Example**
 
 ```bash
-~/.claude/scripts/task test flash luna --resume
+~/.claude/scripts/task test hydrogen-low luna --resume
 ```
 
 **Output and exit code**
@@ -389,10 +414,10 @@ Prints a summary of removed transcripts/history and exits `0` (or non-zero if `c
 
 ## Where Things Live
 
-- **Task state registry**: `$TASK_STATE_DIR` (default `~/.claude/state/tasks`), storing `<id>.json` per task.
-- **Worker switch file**: `~/.claude/state/task-workers.json` (in the parent directory of `$TASK_STATE_DIR`), alongside `task-chatanywhere-quota.json`.
-- **Logs and salvage reports**: `$TASK_LOG_DIR` (default `~/.claude/logs/task-runner`), storing `<id>.log`, `<id>.log.err`, `<id>.log.report` (written on watchdog timeout/stall), and the optional `agy.lock` serial-mode lock.
-- **Write worktrees**: `<repo>/.worktrees/<id>` on branch `task/<id>` when `--write` is passed to `task start`.
+- **Task state registry**: `$TASK_STATE_DIR` (default `~/.claude/state/tasks`), storing `<id>.json` per task and `<l1-id>.tree` (+ `<l1-id>.tree.lock`) for coordinator trees.
+- **Worker switch & Perch settings**: `~/.claude/state/task-workers.json` (in the parent directory of `$TASK_STATE_DIR`), alongside `task-chatanywhere-quota.json` and `<workers_state_dir>/perch-settings/`.
+- **Logs and salvage reports**: `$TASK_LOG_DIR` (default `~/.claude/logs/task-runner`), storing `<id>.log`, `<id>.log.err`, `$TASK_LOG_DIR/<id>.prompt`, `<id>.log.report` (written on watchdog timeout/stall), and the optional `agy.lock` serial-mode lock.
+- **Write worktrees**: `<repo>/.worktrees/<id>` on branch `task/<id>` when `--write` is passed to `task start`. `TASK_REPO_ROOT` points L1 coordinators to the main repo root for `.progress/reports/<l1-id>.md`.
 
 ---
 
@@ -403,3 +428,4 @@ Prints a summary of removed transcripts/history and exits `0` (or non-zero if `c
 - **Watchdog killed the task (`killed: timeout ...` or `killed: stall ...`)**: Inspect the `RAW:` log and `<id>.log.report` salvage file for partial output and modified files. For slow or quiet commands, increase `--timeout`, `--stall`, or `--cmd-stall`, or pass `--watch <path>` pointing to a log file the command updates regularly.
 - **`cannot run worker CLI: ...` (exit code `1`)**: The requested CLI (`codex`, `opencode`, `agy`, `perch`, or `claude`) is missing from `PATH` or failed to start. Verify installation and run `task test <worker>`.
 - **`relay configuration missing: RELAY_BASE_URL is not set` or `relay authentication key unavailable in Keychain`**: Set `RELAY_BASE_URL` and configure the Keychain entry or `TASK_RELAY_KEY_CMD` before using `relay` (see [docs/relay.md](relay.md)).
+- **`TASK_DEPTH >= 2` (exit code `2`)**: L2 workers cannot spawn L3 children or call `task wait` / `task kill` / `task on` / `task off`; return findings to the L1 coordinator instead.
