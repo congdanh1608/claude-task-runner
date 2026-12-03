@@ -20,7 +20,7 @@ def format_in_zone(timestamp, zone):
     return datetime.datetime.fromtimestamp(timestamp, ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
 
 
-class QuotaTest(unittest.TestCase):
+class _QuotaTestBase(unittest.TestCase):
     def setUp(self):
         # Provider CLI calls must be explicitly mocked by each test.
         offline = mock.patch.object(quota, "subprocess", mock.Mock(wraps=subprocess))
@@ -35,6 +35,9 @@ class QuotaTest(unittest.TestCase):
             patcher = mock.patch.object(quota, name, os.path.join(state.name, filename))
             patcher.start()
             self.addCleanup(patcher.stop)
+
+
+class QuotaTest(_QuotaTestBase):
 
     def test_plain_text_columns_align_and_have_separator(self):
         rows = [
@@ -642,7 +645,7 @@ class QuotaTest(unittest.TestCase):
         )
 
 
-class QuotaCachePoolTests(QuotaTest):
+class QuotaCachePoolTests(_QuotaTestBase):
     def _write_cache(self, directory, filename, payload):
         path = os.path.join(directory, filename)
         with open(path, "w") as handle:
