@@ -457,7 +457,8 @@ class ResolveTests(RunnerCase):
                               ("mechanical", "gemini - hydrogen-low"),
                               ("code", "gemini - hydrogen"),
                               ("review", "gemini - neon-medium"),
-                              ("cross", "gemini - carbon")):
+                              ("cross", "gemini - carbon"),
+                              ("coordinate", "gemini - neon")):
             with self.subTest(row=row):
                 result = self.task("resolve", row)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2595,6 +2596,195 @@ class OptionalScriptTests(RunnerCase):
         result = self.task("clean", "sessions")
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("Nothing to clean", result.stdout)
+
+
+class CoordinatorRoutingTests(RunnerCase):
+    def _switch(self, name, enabled):
+        mod = load_module()
+        with mock.patch.dict(os.environ, {"TASK_STATE_DIR": str(self.state)}):
+            mod.switch_file_update(name, enabled)
+
+    def test_coordinate_row_routing_and_row_of_alias_unchanged(self):
+        mod = load_module()
+        self.assertEqual("escalate", mod.ROW_OF_ALIAS["neon"])
+        self.assertEqual(["neon", "sol"], mod.ROWS["coordinate"])
+        self.assertEqual("high", mod.ROW_EFFORT["coordinate"])
+
+        res = self.task("resolve", "coordinate")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual("gemini - neon\n", res.stdout)
+
+        self._switch("neon", False)
+        res = self.task("resolve", "coordinate")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual("codex - sol\n", res.stdout)
+
+        self._switch("neon", True)
+        self._switch("gemini", False)
+        start_res = self.task("start", "coord-sol", self.brief(), "--row", "coordinate",
+                              "--cwd", str(self.work))
+        self.assertEqual(0, start_res.returncode, start_res.stdout + start_res.stderr)
+        self.assertEqual("sol", self.reg("coord-sol")["alias"])
+        self.assertEqual("high", self.reg("coord-sol")["effort"])
+
+        self._switch("codex", False)
+        blocked_res = self.task("start", "coord-blocked", self.brief(), "--row", "coordinate",
+                                "--cwd", str(self.work))
+        self.assertEqual(2, blocked_res.returncode)
+        self.assertIn("BLOCKED:", blocked_res.stdout)
+
+    def test_coordinate_pinned_carbon_high_succeeds_at_depth0(self):
+        res = self.task("start", "gemini", "coord-carbon", self.brief(), "--model", "carbon-high",
+                        "--row", "coordinate", "--pinned", "--cwd", str(self.work))
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        reg = self.reg("coord-carbon")
+        self.assertEqual("carbon-high", reg["alias"])
+        self.assertEqual("coordinate", reg["row"])
+
+    def test_coordinate_default_timeout_and_override(self):
+        res1 = self.task("start", "coord-t1", self.brief(), "--row", "coordinate", "--cwd", str(self.work))
+        self.assertEqual(0, res1.returncode, res1.stdout + res1.stderr)
+        self.assertEqual(3600, self.reg("coord-t1")["timeout"])
+
+        res2 = self.task("start", "coord-t2", self.brief(), "--row", "coordinate", "--timeout", "900",
+                         "--cwd", str(self.work))
+        self.assertEqual(0, res2.returncode, res2.stdout + res2.stderr)
+        self.assertEqual(900, self.reg("coord-t2")["timeout"])
+
+        res3 = self.task("start", "code-t1", self.brief(), "--row", "code", "--cwd", str(self.work))
+        self.assertEqual(0, res3.returncode, res3.stdout + res3.stderr)
+        self.assertEqual(1800, self.reg("code-t1")["timeout"])
+
+    def test_test_aliases_includes_new_models(self):
+        mod = load_module()
+        for alias in ("deepseek", "neon", "neon-medium", "carbon-high", "hydrogen-high"):
+            self.assertIn(alias, mod.TEST_ALIASES)
+
+    def test_caller_depth_and_switch_guards(self):
+        mod = load_module()
+        for bad in ("abc", "-1", ""):
+            with mock.patch.dict(os.environ, {"TASK_DEPTH": bad}):
+                with self.assertRaises(mod.UsageError):
+                    mod.caller_depth()
+            res = self.task("start", "bad-depth", self.brief(), "--row", "code",
+                            "--cwd", str(self.work), TASK_DEPTH=bad)
+            self.assertEqual(2, res.returncode)
+
+        self.write_reg("existing-task", state="DONE", session="SID-1")
+        for cmd in (("start", "d2-start", self.brief(), "--row", "code", "--cwd", str(self.work)),
+                    ("reply", "existing-task", "more"),
+                    ("on", "luna"),
+                    ("off", "luna")):
+            res = self.task(*cmd, TASK_DEPTH="2")
+            self.assertEqual(2, res.returncode, cmd)
+
+        for cmd in (("on", "luna"), ("off", "luna")):
+            res = self.task(*cmd, TASK_DEPTH="1")
+            self.assertEqual(2, res.returncode, cmd)
+
+    def test_l2_allowed_rows_and_owner_only_guards(self):
+        mod = load_module()
+        self.assertEqual(frozenset({"search", "inventory", "mechanical", "code", "deep", "review"}),
+                         mod.L2_ALLOWED_ROWS)
+        for row in sorted(mod.L2_ALLOWED_ROWS):
+            res = self.task("start", "l2-" + row, self.brief(), "--row", row,
+                            "--cwd", str(self.work), TASK_DEPTH="1")
+            self.assertEqual(0, res.returncode, (row, res.stdout + res.stderr))
+
+        for bad_row in ("critical", "cross", "hard", "coordinate", "escalate"):
+            res = self.task("start", "l2-bad-" + bad_row, self.brief(), "--row", bad_row,
+                            "--cwd", str(self.work), TASK_DEPTH="1")
+            self.assertEqual(2, res.returncode, bad_row)
+
+        for owner_alias in mod.OWNER_ONLY:
+            worker, _ = mod.MODELS[owner_alias]
+            res = self.task("start", worker, "l2-own-" + owner_alias, self.brief(),
+                            "--model", owner_alias, "--row", "code", "--pinned",
+                            "--cwd", str(self.work), TASK_DEPTH="1")
+            self.assertEqual(2, res.returncode, owner_alias)
+
+    def test_review_of_validation_and_pinned_same_family_rejected(self):
+        mod = load_module()
+        self.assertEqual("anthropic/claude-sonnet-4-5",
+                         mod.model_family("anthropic/claude-sonnet-4-5-high"))
+        self.write_reg("impl-neon", worker="gemini", model="gemini-4-neon-high", alias="neon")
+
+        res_non_review = self.task("start", "rev-bad-row", self.brief(), "--row", "code",
+                                   "--review-of", "impl-neon", "--cwd", str(self.work))
+        self.assertEqual(2, res_non_review.returncode)
+
+        res_missing = self.task("start", "rev-missing", self.brief(), "--row", "review",
+                                "--review-of", "does-not-exist", "--cwd", str(self.work))
+        self.assertEqual(2, res_missing.returncode)
+
+        res_pinned = self.task("start", "gemini", "rev-pinned", self.brief(), "--model", "neon-medium",
+                               "--row", "review", "--pinned", "--review-of", "impl-neon",
+                               "--cwd", str(self.work))
+        self.assertEqual(2, res_pinned.returncode)
+
+    def test_review_of_routing_fallbacks_and_cross_hint(self):
+        self.write_reg("impl-h", worker="gemini", model="gemini-4-hydrogen-medium", alias="hydrogen")
+        self.write_reg("impl-l", worker="codex", model="gpt-6-luna", alias="luna")
+        self.write_reg("impl-ca", worker="codex", model="gpt-6-luna", alias="chatanywhere")
+        self.write_reg("impl-ds", worker="opencode", model="opencode-go/deepseek-v4.1-flash", alias="deepseek")
+        self.write_reg("impl-n", worker="gemini", model="gemini-4-neon-high", alias="neon")
+
+        res_h = self.task("start", "rev-h", self.brief(), "--row", "review",
+                          "--review-of", "impl-h", "--cwd", str(self.work))
+        self.assertEqual(0, res_h.returncode, res_h.stdout + res_h.stderr)
+        self.assertEqual("neon-medium", self.reg("rev-h")["alias"])
+
+        self._switch("neon-medium", False)
+        self._switch("sol", False)
+        res_ca = self.task("start", "rev-ca", self.brief(), "--row", "review",
+                           "--review-of", "impl-ca", "--cwd", str(self.work))
+        self.assertEqual(0, res_ca.returncode, res_ca.stdout + res_ca.stderr)
+        self.assertEqual("deepseek", self.reg("rev-ca")["alias"])
+        self.assertIn("FALLBACK:", res_ca.stdout)
+
+        self._switch("neon-medium", True)
+        self._switch("sol", True)
+        self._switch("gemini", False)
+        res_l = self.task("start", "rev-l", self.brief(), "--row", "review",
+                          "--review-of", "impl-l", "--cwd", str(self.work))
+        self.assertEqual(0, res_l.returncode, res_l.stdout + res_l.stderr)
+        self.assertEqual("sol", self.reg("rev-l")["alias"])
+
+        self._switch("codex", False)
+        res_ds = self.task("start", "rev-ds", self.brief(), "--row", "review",
+                           "--review-of", "impl-ds", "--cwd", str(self.work))
+        self.assertEqual(2, res_ds.returncode)
+        self.assertIn("BLOCKED:", res_ds.stdout)
+
+        self._switch("gemini", True)
+        self._switch("codex", True)
+        res_cross = self.task("start", "rev-cross", self.brief(), "--row", "cross",
+                              "--review-of", "impl-n", "--cwd", str(self.work))
+        self.assertEqual(0, res_cross.returncode, res_cross.stdout + res_cross.stderr)
+        self.assertEqual("carbon", self.reg("rev-cross")["alias"])
+
+        res_hint = self.task("start", "rev-hint", self.brief(), "--row", "review",
+                             "--review-of", "impl-n", "--cwd", str(self.work))
+        self.assertEqual(0, res_hint.returncode, res_hint.stdout + res_hint.stderr)
+        self.assertEqual("sol", self.reg("rev-hint")["alias"])
+        self.assertIn("FALLBACK: neon-medium same-family-as-impl-n -> sol", res_hint.stdout)
+        self.assertNotIn("HINT:", res_hint.stdout)
+        self.assertIn("HINT: use --row cross for Neon-authored work", res_hint.stderr)
+
+    def test_resolve_review_of_matches_start(self):
+        self.write_reg("impl-n", worker="gemini", model="gemini-4-neon-high", alias="neon")
+        res_cross = self.task("resolve", "cross", "--review-of", "impl-n")
+        self.assertEqual(0, res_cross.returncode, res_cross.stdout + res_cross.stderr)
+        self.assertEqual("gemini - carbon\n", res_cross.stdout)
+        self.assertEqual("", res_cross.stderr)
+
+        res_rev = self.task("resolve", "review", "--review-of", "impl-n")
+        self.assertEqual(0, res_rev.returncode, res_rev.stdout + res_rev.stderr)
+        self.assertEqual("codex - sol\n", res_rev.stdout)
+        self.assertIn("HINT: use --row cross for Neon-authored work", res_rev.stderr)
+
+        res_bad = self.task("resolve", "code", "--review-of", "impl-n")
+        self.assertEqual(2, res_bad.returncode)
 
 
 if __name__ == "__main__":

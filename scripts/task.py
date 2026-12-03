@@ -73,11 +73,25 @@ ROWS = {
     "critical": ["neon", "sol", "deepseek"],
     # Hard bugs and any implementer FAIL: Neon high (costly, so never a default), then Sol, DeepSeek.
     "escalate": ["neon", "sol", "deepseek"],
+    # Coordinator (L1): Neon high -> Sol high (never DeepSeek, never OWNER_ONLY carbon-high unless --pinned).
+    "coordinate": ["neon", "sol"],
 }
 ROW_ALIASES = {"hard": "cross"}
 # Codex reasoning effort per row when --effort is not given (Gemini effort lives in the model name).
 ROW_EFFORT = {"search": "low", "inventory": "low", "mechanical": "low", "code": "medium", "deep": "high",
-              "review": "medium", "cross": "medium", "critical": "high", "escalate": "high"}
+              "review": "medium", "cross": "medium", "critical": "high", "escalate": "high", "coordinate": "high"}
+L2_ALLOWED_ROWS = frozenset({"search", "inventory", "mechanical", "code", "deep", "review"})
+MODEL_FAMILY = {
+    "hydrogen": "hydrogen", "hydrogen-low": "hydrogen", "hydrogen-high": "hydrogen",
+    "neon": "neon", "neon-medium": "neon",
+    "carbon": "carbon", "carbon-high": "carbon",
+    "flash": "flash",
+    "sonnet": "sonnet",
+    "luna": "luna", "chatanywhere": "luna",
+    "sol": "sol",
+    "deepseek": "deepseek", "deepseek-free": "deepseek", "perch-deepseek": "deepseek",
+    "relay-sonnet": "relay-sonnet", "relay-haiku": "relay-haiku", "relay-opus": "relay-opus",
+}
 # chatanywhere: Luna on the ChatAnywhere free key through the Codex CLI (provider via -c), tail of rows.
 CHATANYWHERE = "chatanywhere"
 CHATANYWHERE_URL = "https://api.chatanywhere.org/v1"
@@ -103,8 +117,9 @@ EXIT_CODES = {"DONE": 0, "NEED-INPUT": 3, "FAIL": 1, "QUOTA": 4, "RUNNING": 5}
 MAX_REPLIES = 2
 STATUS_BODY_LINES = 10
 DEFAULT_LOCK_WAIT = 600
-TEST_ALIASES = ("luna", "sol", "chatanywhere", "flash", "hydrogen", "hydrogen-low", "carbon", "sonnet", "codex", "opencode", "gemini", "perch",
-                "perch-deepseek", "deepseek-free", "relay-sonnet", "relay-haiku", "relay-opus", "relay")
+TEST_ALIASES = ("luna", "sol", "chatanywhere", "flash", "hydrogen", "hydrogen-low", "hydrogen-high", "carbon", "carbon-high",
+                "neon", "neon-medium", "sonnet", "codex", "opencode", "gemini", "perch",
+                "deepseek", "perch-deepseek", "deepseek-free", "relay-sonnet", "relay-haiku", "relay-opus", "relay")
 TEST_ALIAS_MAP = {"codex": "luna", "opencode": "deepseek", "gemini": "hydrogen-low", "perch": "perch-deepseek",
                   "relay": "relay-sonnet"}
 _UNSET = object()
@@ -265,19 +280,65 @@ def mark_quota_blocked(alias):
         pass
 
 
+def caller_depth():
+    """Return the validated integer TASK_DEPTH (default 0)."""
+    raw = os.environ.get("TASK_DEPTH", "0")
+    if not re.fullmatch(r"\d+", raw, re.ASCII):
+        raise UsageError("invalid TASK_DEPTH: %r" % raw)
+    return int(raw)
+
+
+def model_family(alias_or_model):
+    """Return the canonical model family key for an alias or model identifier."""
+    if not alias_or_model:
+        return None
+    if alias_or_model in MODEL_FAMILY:
+        return MODEL_FAMILY[alias_or_model]
+    alias = model_alias(None, alias_or_model)
+    if alias in MODEL_FAMILY:
+        return MODEL_FAMILY[alias]
+    return re.sub(r"-(?:low|medium|high|xhigh|free)$", "", alias_or_model)
+
+
+def _resolve_review_target(review_of, row):
+    """Validate --review-of for review/cross rows and return the implementer model family."""
+    if row not in ("review", "cross"):
+        raise UsageError("--review-of is only valid with --row review or --row cross")
+    impl_reg = load_reg(review_of)
+    impl_alias = impl_reg.get("alias") or model_alias(impl_reg.get("worker"), impl_reg.get("model"))
+    impl_family = model_family(impl_alias or impl_reg.get("model"))
+    if row == "review" and impl_family == "neon":
+        print("HINT: use --row cross for Neon-authored work", file=sys.stderr)
+    return impl_family
+
+
 def normalize_row(row):
     """Map legacy row aliases (such as 'hard') to their canonical row name."""
     return ROW_ALIASES.get(row, row)
 
 
-def resolve_row(row, preferred=None, state=None):
+def resolve_row(row, preferred=None, state=None, exclude_family=None, blocked_providers=None):
     """Choose the first enabled row candidate, preserving start's fallback order."""
     row = normalize_row(row)
     state = worker_switches() if state is None else state
+    blocked = set(blocked_providers or ())
     alias = preferred or ROWS[row][0]
-    if not model_on(alias, state) or quota_blocked(alias):
-        alternatives = [name for name in ROWS[row] if model_on(name, state) and not quota_blocked(name)]
+
+    def _eligible(name):
+        if not model_on(name, state) or quota_blocked(name):
+            return False
+        if exclude_family and model_family(name) == exclude_family:
+            return False
+        if blocked and MODELS[name][0] in blocked:
+            return False
+        return True
+
+    if not _eligible(alias):
+        alternatives = [name for name in ROWS[row] if _eligible(name)]
         if not alternatives:
+            if exclude_family and any(model_on(name, state) and not quota_blocked(name)
+                                      and MODELS[name][0] not in blocked for name in ROWS[row]):
+                raise UsageError("no distinct reviewer model enabled for implementer family %s" % exclude_family)
             raise UsageError("all workers for row %s are off; Claude mode (task skill) or ask the user" % row)
         alias = alternatives[0]
     worker, model = MODELS[alias]
@@ -287,7 +348,9 @@ def resolve_row(row, preferred=None, state=None):
 
 
 def cmd_resolve(args):
-    alias, worker, _ = resolve_row(args.row, state=worker_switches(readonly=True))
+    review_of = getattr(args, "review_of", None)
+    exclude_family = _resolve_review_target(review_of, args.row) if review_of else None
+    alias, worker, _ = resolve_row(args.row, state=worker_switches(readonly=True), exclude_family=exclude_family)
     print("%s - %s" % (worker, alias))
     return 0
 
@@ -1590,6 +1653,9 @@ def resolve_watch_paths(paths, base, existing=()):
 
 
 def cmd_start(args):
+    depth = caller_depth()
+    if depth >= 2:
+        raise UsageError("max task depth (2) reached: L2 workers cannot start child tasks")
     if len(args.positionals) == 3:
         worker, task_id, brief_path = args.positionals
         if worker not in DEFAULT_MODELS:
@@ -1627,6 +1693,11 @@ def cmd_start(args):
         alias = ROWS[row][0]
     if alias not in ROWS[row] and alias not in OWNER_ONLY:
         raise UsageError("worker/model does not belong to row " + row)
+    if depth == 1:
+        if row not in L2_ALLOWED_ROWS:
+            raise UsageError("row %s is not allowed at depth 1" % row)
+        if alias in OWNER_ONLY:
+            raise UsageError("model %s is owner-only and not allowed at depth 1" % alias)
     if worker and worker != MODELS[alias][0]:
         raise UsageError("worker/model mismatch")
     if args.pinned and not (worker and explicit_model):
@@ -1642,18 +1713,28 @@ def cmd_start(args):
     if explicit_model is None and alias == "flash":
         model = "gemini-3.8-flash-medium" if row == "search" else "gemini-3.8-flash-high"
     state = worker_switches()
+    review_of = getattr(args, "review_of", None)
+    exclude_family = None
+    if review_of:
+        exclude_family = _resolve_review_target(review_of, row)
+        if args.pinned and model_family(alias) == exclude_family:
+            raise UsageError("pinned reviewer model matches implementer family")
     if args.pinned and not model_on(alias, state):
         print("BLOCKED: %s is off (explicitly named); ask the user" % model)
         return 2
     try:
-        chosen, worker, resolved_model = resolve_row(row, preferred=alias, state=state)
+        chosen, worker, resolved_model = resolve_row(row, preferred=alias, state=state,
+                                                     exclude_family=exclude_family)
     except UsageError as error:
         print("BLOCKED: " + str(error))
         return 2
     fallback = None
     if chosen != alias:
         fallback = {"from": alias, "to": chosen}
-        print("FALLBACK: %s off -> %s" % (alias, chosen))
+        if exclude_family and model_family(alias) == exclude_family:
+            print("FALLBACK: %s same-family-as-%s -> %s" % (alias, review_of, chosen))
+        else:
+            print("FALLBACK: %s off -> %s" % (alias, chosen))
     model = explicit_model if chosen == alias and explicit_model else resolved_model
     if not ID_RE.match(task_id):
         raise UsageError("bad task id (use letters, digits, . _ -): " + task_id)
@@ -1670,19 +1751,20 @@ def cmd_start(args):
     worktree = make_worktree(cwd, task_id) if args.write else None
     watch_paths = resolve_watch_paths(args.watch, worktree or cwd)
     prompt = brief + ("" if brief.endswith("\n") else "\n") + "\n" + CONTRACT_FOOTER
+    timeout = args.timeout if args.timeout is not None else (3600 if row == "coordinate" else 1800)
     os.makedirs(log_dir(), exist_ok=True)
     reg = {
         "id": task_id, "worker": worker, "model": model, "alias": chosen, "row": row, "effort": args.effort,
         "fallback": fallback,
         "cwd": cwd, "worktree": worktree, "session": None, "state": "RUNNING", "replies": 0,
         "raw_log": os.path.join(log_dir(), task_id + ".log"), "report": {},
-        "timeout": args.timeout, "watch_paths": watch_paths, "cmd_stall": args.cmd_stall,
+        "timeout": timeout, "watch_paths": watch_paths, "cmd_stall": args.cmd_stall,
         "started": now(), "updated": now(),
     }
     if reg["effort"] is None and worker == "codex":
         reg["effort"] = ROW_EFFORT.get(row)
     stall = args.stall if args.stall is not None else default_stall(chosen)
-    execute(reg, prompt, True, args.timeout, stall, args.cmd_stall)
+    execute(reg, prompt, True, timeout, stall, args.cmd_stall)
     if twin_hop(reg, args.pinned, prompt, args):
         print("FALLBACK: %s %s -> %s" % (reg["fallback"]["from"], reg["fallback"]["reason"],
                                          reg["alias"]))
@@ -1708,12 +1790,14 @@ def twin_hop(reg, pinned, prompt, args):
     reg["alias"] = twin
     reg["session"] = None
     reg["report"] = {}
-    execute(reg, prompt, True, args.timeout, args.stall if args.stall is not None else default_stall(twin),
-            args.cmd_stall)
+    execute(reg, prompt, True, reg.get("timeout", 1800),
+            args.stall if args.stall is not None else default_stall(twin), args.cmd_stall)
     return True
 
 
 def cmd_reply(args):
+    if caller_depth() >= 2:
+        raise UsageError("max task depth (2) reached: L2 workers cannot reply to tasks")
     reg = refresh(load_reg(args.id))
     if reg["state"] == "RUNNING":
         raise UsageError("task %s is still running" % args.id)
@@ -1930,6 +2014,8 @@ def cmd_list(args):
 
 
 def cmd_switch(args):
+    if caller_depth() >= 1:
+        raise UsageError("worker switches may only be changed by main or the owner")
     switch_file_update(args.name, args.command == "on")
     return 0
 
@@ -1962,12 +2048,14 @@ def build_parser():
     start.add_argument("--pinned", action="store_true")
     start.add_argument("--write", action="store_true", help="work in a new worktree on branch task/<id>")
     start.add_argument("--cwd")
-    start.add_argument("--timeout", type=int, default=1800)
+    start.add_argument("--review-of")
+    start.add_argument("--timeout", type=int, default=None)
     start.add_argument("--stall", type=int)
     start.add_argument("--cmd-stall", type=int, default=1800)
     start.add_argument("--watch", action="append", default=[])
     resolve = sub.add_parser("resolve", help="resolve the enabled CLI and model for a row")
     resolve.add_argument("row", type=normalize_row, choices=sorted(ROWS))
+    resolve.add_argument("--review-of")
     reply = sub.add_parser("reply", help="send a follow-up message to the worker session")
     reply.add_argument("id")
     reply.add_argument("message")
