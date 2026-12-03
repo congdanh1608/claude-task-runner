@@ -26,7 +26,7 @@ Each row lists model aliases in priority order (first = preferred). Default `--t
 | `inventory` | 1. `flash` (`gemini`: `gemini-3.8-flash-high`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `180`s (`flash`, `luna`, `deepseek`)<br>`300`s (`chatanywhere`) | `None` |
 | `mechanical` | 1. `hydrogen-low` (`gemini`: `gemini-4-hydrogen-low`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `300`s (`hydrogen-low`, `chatanywhere`)<br>`180`s (`luna`, `deepseek`) | Codex `low` (Gemini: in the model name; OpenCode: none) |
 | `code` | 1. `hydrogen` (`gemini`: `gemini-4-hydrogen-medium`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `300`s (`hydrogen`, `chatanywhere`)<br>`180`s (`luna`, `deepseek`) | Codex `medium` (Gemini: in the model name; OpenCode: none) |
-| `review` | 1. `carbon` (`gemini`: `gemini-4-carbon-low`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `luna` (`codex`: `gpt-6-luna`)<br>4. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>5. `argon` (`gemini`: `gemini-4-argon-low`) | `300`s (`carbon`, `sol`, `argon`)<br>`180`s (`luna`, `deepseek`) | Codex `medium` (Gemini: in the model name; OpenCode: none) |
+| `review` | 1. `carbon` (`gemini`: `gemini-4-carbon-low`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `luna` (`codex`: `gpt-6-luna`)<br>4. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`) | `300`s (`carbon`, `sol`)<br>`180`s (`luna`, `deepseek`) | Codex `medium` (Gemini: in the model name; OpenCode: none) |
 | `deep` | 1. `hydrogen-high` (`gemini`: `gemini-4-hydrogen-high`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `300`s (`hydrogen-high`, `chatanywhere`)<br>`180`s (`luna`, `deepseek`) | Codex `high` (Gemini: in the model name; OpenCode: none) |
 | `critical` | 1. `carbon-high` (`gemini`: `gemini-4-carbon-high`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`) | `300`s (`carbon-high`, `sol`)<br>`180`s (`deepseek`) | Codex `high` (Gemini: in the model name; OpenCode: none) |
 | `escalate` | 1. `neon` (`gemini`: `gemini-4-neon-high`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`) | `300`s (`neon`, `sol`)<br>`180`s (`deepseek`) | Codex `high` (Gemini: in the model name; OpenCode: none) |
@@ -51,7 +51,7 @@ When one or more CLIs are disabled via `task off <cli>` (see [docs/workers.md](w
 | Turned Off | `code`, `deep`, `review`, `hard`, `critical`, `escalate`, `mechanical` Rows Run On | `search`, `inventory` Rows Run On |
 | --- | --- | --- |
 | Gemini | Codex (`luna`, `sol`), then OpenCode (`code`: `luna`, `deepseek`) | `luna`, then `deepseek` |
-| Codex | Gemini (`hydrogen`, `hydrogen-low`, `hydrogen-high`, `carbon`, `carbon-high`, `neon`, `neon-medium`), then OpenCode (`argon` last in `review`) | `flash` |
+| Codex | Gemini (`hydrogen`, `hydrogen-low`, `hydrogen-high`, `carbon`, `carbon-high`, `neon`, `neon-medium`), then OpenCode | `flash` |
 | OpenCode | Gemini, then Codex | `flash` |
 | Gemini + Codex | OpenCode (`deepseek`) | `deepseek` |
 | All three | Claude subagents (if configured) | Ask user |

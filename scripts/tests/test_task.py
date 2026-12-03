@@ -530,10 +530,11 @@ class ResolveTests(RunnerCase):
             self.assertLess(clis.index("codex"), clis.index("opencode"), row)
         self.assertEqual(["luna", "deepseek", "hydrogen-low", "chatanywhere"], mod.ROWS["search"])
         self.assertEqual(["luna", "deepseek", "hydrogen-low", "chatanywhere"], mod.ROWS["inventory"])
+        self.assertEqual(["carbon", "sol", "luna", "deepseek"], mod.ROWS["review"])
+        self.assertNotIn("argon", mod.MODELS)
         self.assertEqual("claude-sonnet-5-5-medium", mod.MODELS["sonnet"][1])
-        self.assertEqual({"hydrogen": "gemini-4-hydrogen-medium", "argon": "gemini-4-argon-low",
-                          "carbon": "gemini-4-carbon-low"},
-                         {name: mod.MODELS[name][1] for name in ("hydrogen", "argon", "carbon")})
+        self.assertEqual({"hydrogen": "gemini-4-hydrogen-medium", "carbon": "gemini-4-carbon-low"},
+                         {name: mod.MODELS[name][1] for name in ("hydrogen", "carbon")})
 
     def test_resolve_all_off_is_one_line_failure(self):
         self.switches("gemini", "codex", "opencode", "chatanywhere")
@@ -671,7 +672,7 @@ class WorkerSwitchTests(RunnerCase):
                  ("mechanical", "hydrogen-low", "luna", "gpt-6-luna")]
         for index, (row, disabled, chosen, model) in enumerate(cases):
             with self.subTest(row=row):
-                for name in ("sol", "luna", "deepseek-free", "deepseek", "flash", "hydrogen", "hydrogen-low", "argon", "carbon",
+                for name in ("sol", "luna", "deepseek-free", "deepseek", "flash", "hydrogen", "hydrogen-low", "carbon",
                              "neon-medium", "sonnet", "codex", "opencode", "gemini"):
                     self.task("on", name)
                 self.switches(disabled)
@@ -808,6 +809,31 @@ class WorkerSwitchTests(RunnerCase):
         result = self.task("status", "legacy-quota")
         self.assertEqual(result.returncode, 4)
         self.assertIn("HINT: task off flash", result.stdout)
+
+    def test_retired_argon_fails_with_hint(self):
+        started = self.task("start", "retired-argon", self.brief(), "--model", "argon", "--cwd", str(self.work))
+        self.assertEqual(started.returncode, 2)
+        self.assertIn("unsupported model: argon", started.stderr)
+        self.assertIn("argon was retired on 2026-11-30", started.stderr)
+        self.assertFalse((self.state / "retired-argon.json").exists())
+        for action in ("on", "off"):
+            res = self.task(action, "argon")
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("unknown worker/model: argon", res.stderr)
+            self.assertIn("argon was retired on 2026-11-30", res.stderr)
+
+    def test_switch_state_ignores_and_drops_retired_argon_key(self):
+        switches_path = self.state.parent / "task-workers.json"
+        switches_path.parent.mkdir(parents=True, exist_ok=True)
+        switches_path.write_text(json.dumps({"argon": False, "luna": True}) + "\n")
+        listed = self.task("workers")
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        self.assertNotIn("argon", listed.stdout)
+        toggled = self.task("off", "luna")
+        self.assertEqual(toggled.returncode, 0, toggled.stdout + toggled.stderr)
+        saved = json.loads(switches_path.read_text())
+        self.assertNotIn("argon", saved)
+        self.assertFalse(saved["luna"])
 
 
 class StartTests(RunnerCase):

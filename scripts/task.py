@@ -48,7 +48,6 @@ MODELS = {
     "hydrogen": ("gemini", "gemini-4-hydrogen-medium"),
     "hydrogen-low": ("gemini", "gemini-4-hydrogen-low"),
     "hydrogen-high": ("gemini", "gemini-4-hydrogen-high"),
-    "argon": ("gemini", "gemini-4-argon-low"),
     "carbon": ("gemini", "gemini-4-carbon-low"),
     "carbon-high": ("gemini", "gemini-4-carbon-high"),
     "neon": ("gemini", "gemini-4-neon-high"),
@@ -57,7 +56,6 @@ MODELS = {
 }
 ROWS = {
     # Priority with everything on: Gemini, then Codex, then OpenCode, chatanywhere last.
-    # Argon is last in review: ~280 s per model call, kept only so a pinned argon task resolves.
     # Lightweight rows (search, inventory): Luna low -> paid DeepSeek -> Hydrogen low -> chatanywhere.
     # Sonnet (agy) is pinned-only, its pool is tiny.
     # deepseek-free, perch-deepseek, and relay are explicitly named only (never in a row);
@@ -68,7 +66,7 @@ ROWS = {
     "code": ["hydrogen", "luna", "deepseek", "chatanywhere"],
     # Hard code (many files, debug without a test): Hydrogen high.
     "deep": ["hydrogen-high", "luna", "deepseek", "chatanywhere"],
-    "review": ["carbon", "sol", "luna", "deepseek", "argon"],
+    "review": ["carbon", "sol", "luna", "deepseek"],
     # Spec/plan review: Neon medium, a different model from Carbon high that wrote the spec/plan.
     "hard": ["neon-medium", "sol", "luna", "deepseek"],
     # Risky changes and hard bugs: Carbon high, Sol high (pass --effort high), DeepSeek.
@@ -87,7 +85,7 @@ CHATANYWHERE_QUOTA_FILE = "task-chatanywhere-quota.json"
 TWINS = {"deepseek-free": "deepseek"}
 OWNER_ONLY = ("flash", "deepseek-free", "sonnet", "perch-deepseek", "relay-sonnet", "relay-haiku", "relay-opus")
 ROW_OF_ALIAS = {"flash": "search", "luna": "code", "sol": "hard", "deepseek": "mechanical",
-                "hydrogen": "code", "hydrogen-low": "mechanical", "hydrogen-high": "deep", "argon": "review", "carbon": "review", "neon-medium": "hard", "carbon-high": "critical", "neon": "escalate",
+                "hydrogen": "code", "hydrogen-low": "mechanical", "hydrogen-high": "deep", "carbon": "review", "neon-medium": "hard", "carbon-high": "critical", "neon": "escalate",
                 "chatanywhere": "code",
                 "deepseek-free": "mechanical", "perch-deepseek": "mechanical", "sonnet": "code",
                 "relay-sonnet": "mechanical", "relay-haiku": "mechanical", "relay-opus": "mechanical"}
@@ -104,7 +102,7 @@ EXIT_CODES = {"DONE": 0, "NEED-INPUT": 3, "FAIL": 1, "QUOTA": 4, "RUNNING": 5}
 MAX_REPLIES = 2
 STATUS_BODY_LINES = 10
 DEFAULT_LOCK_WAIT = 600
-TEST_ALIASES = ("luna", "sol", "chatanywhere", "flash", "hydrogen", "hydrogen-low", "argon", "carbon", "sonnet", "codex", "opencode", "gemini", "perch",
+TEST_ALIASES = ("luna", "sol", "chatanywhere", "flash", "hydrogen", "hydrogen-low", "carbon", "sonnet", "codex", "opencode", "gemini", "perch",
                 "perch-deepseek", "deepseek-free", "relay-sonnet", "relay-haiku", "relay-opus", "relay")
 TEST_ALIAS_MAP = {"codex": "luna", "opencode": "deepseek", "gemini": "hydrogen-low", "perch": "perch-deepseek",
                   "relay": "relay-sonnet"}
@@ -203,10 +201,14 @@ def _worker_switches_locked(path, readonly=False):
     return state
 
 
+def _unknown_alias_message(prefix, name):
+    return prefix + name + ("\nargon was retired on 2026-11-30" if name == "argon" else "")
+
+
 def switch_file_update(name, enabled):
     valid = set(MODELS) | set(DEFAULT_MODELS)
     if name not in valid:
-        raise UsageError("unknown worker/model: " + name)
+        raise UsageError(_unknown_alias_message("unknown worker/model: ", name))
     directory = workers_state_dir()
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, WORKERS_STATE)
@@ -1561,8 +1563,8 @@ def make_worktree(cwd, task_id):
 
 
 def default_stall(alias):
-    # Gemini 4 models think in long silent steps (Argon, Carbon about an hour per bench run): Sol-like stall.
-    slow = ("sol", "chatanywhere", "hydrogen", "hydrogen-low", "hydrogen-high", "argon", "carbon", "carbon-high", "neon", "neon-medium", "relay-sonnet", "relay-haiku", "relay-opus")
+    # Gemini 4 models think in long silent steps (Carbon about an hour per bench run): Sol-like stall.
+    slow = ("sol", "chatanywhere", "hydrogen", "hydrogen-low", "hydrogen-high", "carbon", "carbon-high", "neon", "neon-medium", "relay-sonnet", "relay-haiku", "relay-opus")
     return 900 if alias == "perch-deepseek" else 300 if alias in slow else 180
 
 
@@ -1590,7 +1592,7 @@ def cmd_start(args):
         raise UsageError("invalid relay model id: use letters, digits, dot, underscore, colon or hyphen")
     alias = model_alias(worker, explicit_model) if explicit_model else None
     if explicit_model and not alias:
-        raise UsageError("unsupported model: " + explicit_model)
+        raise UsageError(_unknown_alias_message("unsupported model: ", explicit_model))
     if explicit_model in MODELS and alias == explicit_model:
         explicit_model = MODELS[alias][1]
     if args.row:
@@ -1849,7 +1851,7 @@ def cmd_test(args):
 def default_timeout(alias):
     if alias == "perch-deepseek":
         return 900
-    if alias in ("sol", "hydrogen", "hydrogen-low", "hydrogen-high", "argon", "carbon", "carbon-high", "neon", "neon-medium", "relay-sonnet", "relay-haiku", "relay-opus"):
+    if alias in ("sol", "hydrogen", "hydrogen-low", "hydrogen-high", "carbon", "carbon-high", "neon", "neon-medium", "relay-sonnet", "relay-haiku", "relay-opus"):
         return 300
     return 180
 
