@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import io
 import json
 import os
 import subprocess
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 RESULT_MARKER = "__RUN_TESTS_RESULT__:"
 
@@ -24,6 +25,12 @@ SLOW_CLASS_CHUNK_SIZES: Dict[str, int] = {
     "test_skill_updates.SkillUpdatesTests": 6,
 }
 
+# Timing-sensitive classes (wall-clock assertions) run in a dedicated lane with
+# capped concurrency so CPU contention from other workers does not cause flakes.
+TIMING_SENSITIVE_CLASSES: Set[str] = {
+    "test_task.StartTests",
+}
+
 
 def _iter_test_cases(suite: unittest.TestSuite):
     for item in suite:
@@ -33,14 +40,45 @@ def _iter_test_cases(suite: unittest.TestSuite):
             yield item
 
 
+def unit_class_name(unit_name: str) -> str:
+    """Extract 'module.Class' from a unit name (chunked, single-test, or class)."""
+    if "[" in unit_name:
+        return unit_name.split("[", 1)[0]
+    parts = unit_name.split(".")
+    if len(parts) > 2:
+        return ".".join(parts[:2])
+    return unit_name
+
+
+def _run_failed_discovery_case(case: unittest.TestCase) -> Dict[str, object]:
+    """Run a unittest _FailedTest directly so the original import/syntax traceback is preserved."""
+    buf = io.StringIO()
+    t0 = time.monotonic()
+    result = unittest.TextTestRunner(stream=buf, verbosity=1).run(case)
+    elapsed = time.monotonic() - t0
+    return {
+        "name": case.id(),
+        "run": result.testsRun,
+        "failures": len(result.failures),
+        "errors": len(result.errors),
+        "skipped": len(result.skipped),
+        "passed": result.wasSuccessful(),
+        "returncode": 1,
+        "elapsed": elapsed,
+        "output": buf.getvalue().strip(),
+    }
+
+
 def discover_units(
     start_dir: str,
     pattern: str,
     top_level_dir: Optional[str] = None,
-) -> Tuple[int, List[Tuple[str, List[str]]]]:
+    slow_chunk_sizes: Optional[Dict[str, int]] = None,
+) -> Tuple[int, List[Tuple[str, List[str]]], List[unittest.TestCase]]:
     """Discover tests via unittest and group them into parallelizable units."""
     abs_start = os.path.abspath(start_dir)
     abs_top = os.path.abspath(top_level_dir) if top_level_dir else abs_start
+    chunk_map = SLOW_CLASS_CHUNK_SIZES if slow_chunk_sizes is None else slow_chunk_sizes
 
     added_path = False
     if abs_top not in sys.path:
@@ -55,33 +93,36 @@ def discover_units(
 
     discovered_count = suite.countTestCases()
     grouped: Dict[str, List[str]] = {}
+    failed_cases: List[unittest.TestCase] = []
     for case in _iter_test_cases(suite):
+        if case.__class__.__name__ == "_FailedTest":
+            failed_cases.append(case)
+            continue
         cls_key = "{}.{}".format(case.__class__.__module__, case.__class__.__qualname__)
         grouped.setdefault(cls_key, []).append(case.id())
 
-    units: List[Tuple[str, List[str]]] = []
+    units_with_key: List[Tuple[str, str, List[str]]] = []
     for cls_key in sorted(grouped):
         test_ids = grouped[cls_key]
-        chunk_size = SLOW_CLASS_CHUNK_SIZES.get(cls_key)
+        chunk_size = chunk_map.get(cls_key)
         if chunk_size is None or len(test_ids) <= chunk_size:
-            units.append((cls_key, test_ids))
+            units_with_key.append((cls_key, cls_key, test_ids))
         elif chunk_size == 1:
             for tid in test_ids:
                 method_name = tid.rsplit(".", 1)[-1]
-                units.append(("{}.{}".format(cls_key, method_name), [tid]))
+                units_with_key.append((cls_key, "{}.{}".format(cls_key, method_name), [tid]))
         else:
             for idx in range(0, len(test_ids), chunk_size):
                 chunk = test_ids[idx : idx + chunk_size]
-                units.append(("{}[{}]".format(cls_key, idx // chunk_size + 1), chunk))
+                units_with_key.append((cls_key, "{}[{}]".format(cls_key, idx // chunk_size + 1), chunk))
 
-    # Schedule split/slow units first so long tails start immediately.
-    units.sort(key=lambda u: (0 if u[0].split("[")[0].rsplit(".", 1)[0] in SLOW_CLASS_CHUNK_SIZES
-                              or u[0].rsplit(".", 1)[0] in SLOW_CLASS_CHUNK_SIZES else 1,
-                              -len(u[1]), u[0]))
-    return discovered_count, units
+    # Schedule slow/chunked units first so long tails start immediately.
+    units_with_key.sort(key=lambda u: (0 if u[0] in chunk_map else 1, -len(u[2]), u[1]))
+    units = [(name, tids) for _, name, tids in units_with_key]
+    return discovered_count, units, failed_cases
 
 
-def _run_worker(start_dir: str, top_level_dir: str, test_ids: List[str]) -> int:
+def _run_worker(top_level_dir: str, test_ids: List[str]) -> int:
     """Worker entrypoint executed inside an isolated subprocess."""
     if top_level_dir not in sys.path:
         sys.path.insert(0, top_level_dir)
@@ -105,7 +146,6 @@ def _run_worker(start_dir: str, top_level_dir: str, test_ids: List[str]) -> int:
 
 def _run_unit(
     script_path: str,
-    abs_start: str,
     abs_top: str,
     unit_name: str,
     test_ids: List[str],
@@ -129,8 +169,6 @@ def _run_unit(
         sys.executable,
         script_path,
         "--worker",
-        "--start-dir",
-        abs_start,
         "--top-level-dir",
         abs_top,
     ] + test_ids
@@ -184,17 +222,55 @@ def _run_unit(
 
     return {
         "name": unit_name,
-        "expected_count": len(test_ids),
         "run": tests_run,
         "failures": failures,
         "errors": errors,
         "skipped": skipped,
         "passed": passed,
-        "timed_out": timed_out,
         "returncode": returncode,
         "elapsed": elapsed,
         "output": clean_output,
     }
+
+
+def _execute_units(
+    script_path: str,
+    abs_top: str,
+    units: List[Tuple[str, List[str]]],
+    jobs: int,
+    timeout_sec: int,
+) -> List[Dict[str, object]]:
+    timing_units = [(i, u) for i, u in enumerate(units) if unit_class_name(u[0]) in TIMING_SENSITIVE_CLASSES]
+    normal_units = [(i, u) for i, u in enumerate(units) if unit_class_name(u[0]) not in TIMING_SENSITIVE_CLASSES]
+
+    results: List[Dict[str, object]] = []
+    with tempfile.TemporaryDirectory(prefix="run-tests-") as sandbox_root:
+        if jobs == 1 or not timing_units or not normal_units:
+            max_w = min(3, jobs) if (timing_units and not normal_units) else jobs
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+                futures = [
+                    pool.submit(_run_unit, script_path, abs_top, name, tids, sandbox_root, idx, timeout_sec)
+                    for idx, (name, tids) in enumerate(units)
+                ]
+                for fut in concurrent.futures.as_completed(futures):
+                    results.append(fut.result())
+            return results
+
+        budget = max(2, (jobs * 3) // 4)
+        timing_workers = min(2, max(1, budget // 3))
+        normal_workers = max(1, budget - timing_workers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=timing_workers) as timing_pool, \
+             concurrent.futures.ThreadPoolExecutor(max_workers=normal_workers) as normal_pool:
+            futures = [
+                timing_pool.submit(_run_unit, script_path, abs_top, name, tids, sandbox_root, idx, timeout_sec)
+                for idx, (name, tids) in timing_units
+            ] + [
+                normal_pool.submit(_run_unit, script_path, abs_top, name, tids, sandbox_root, idx, timeout_sec)
+                for idx, (name, tids) in normal_units
+            ]
+            for fut in concurrent.futures.as_completed(futures):
+                results.append(fut.result())
+    return results
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -212,13 +288,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     abs_top = os.path.abspath(args.top_level_dir) if args.top_level_dir else abs_start
 
     if args.worker:
-        return _run_worker(abs_start, abs_top, args.worker_tests)
+        return _run_worker(abs_top, args.worker_tests)
 
     jobs = max(1, args.jobs)
-    discovered_count, units = discover_units(abs_start, args.pattern, abs_top)
+    discovered_count, units, failed_cases = discover_units(abs_start, args.pattern, abs_top)
     print(
         "Discovered {} tests across {} units (workers={})".format(
-            discovered_count, len(units), jobs
+            discovered_count, len(units) + len(failed_cases), jobs
         ),
         flush=True,
     )
@@ -229,26 +305,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     wall_start = time.monotonic()
     script_path = os.path.abspath(__file__)
-    results: List[Dict[str, object]] = []
-
-    with tempfile.TemporaryDirectory(prefix="run-tests-") as sandbox_root:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = [
-                pool.submit(
-                    _run_unit,
-                    script_path,
-                    abs_start,
-                    abs_top,
-                    unit_name,
-                    test_ids,
-                    sandbox_root,
-                    idx,
-                    args.timeout,
-                )
-                for idx, (unit_name, test_ids) in enumerate(units)
-            ]
-            for fut in concurrent.futures.as_completed(futures):
-                results.append(fut.result())
+    results = [_run_failed_discovery_case(case) for case in failed_cases]
+    if units:
+        results.extend(_execute_units(script_path, abs_top, units, jobs, args.timeout))
 
     wall_elapsed = time.monotonic() - wall_start
     total_run = sum(int(r["run"]) for r in results)
