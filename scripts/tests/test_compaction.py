@@ -129,14 +129,15 @@ class CompactionConfigTests(unittest.TestCase):
 
             perch_home = user_home / ".perch"
             perch_home.mkdir()
-            (perch_home / "cli-settings.json").write_text(
-                json.dumps({"version": 2, "extra": "ignored", "autoCompactPercent": 50})
-            )
-            settings_dir2 = self.mod.ensure_perch_settings_dir(
-                str(workers_dir), user_home=str(user_home)
-            )
-            data2 = json.loads((Path(settings_dir2) / "cli-settings.json").read_text())
-            self.assertEqual(data2, {"version": 1, "autoCompactPercent": 80})
+            for bad_ver in (2, True):
+                (perch_home / "cli-settings.json").write_text(
+                    json.dumps({"version": bad_ver, "extra": "ignored", "autoCompactPercent": 50})
+                )
+                settings_dir2 = self.mod.ensure_perch_settings_dir(
+                    str(workers_dir), user_home=str(user_home)
+                )
+                data2 = json.loads((Path(settings_dir2) / "cli-settings.json").read_text())
+                self.assertEqual(data2, {"version": 1, "autoCompactPercent": 80})
 
     def test_gemini_pre_reply_compact_and_cleanup_backups_only_when_enabled(self):
         self.assertIsInstance(self.mod.GEMINI_NATIVE_COMPACT_CONFIRMED, bool)
@@ -228,6 +229,25 @@ class CompactionRolloverTests(unittest.TestCase):
             self.assertEqual(
                 self.mod.estimate_session_tokens("relay", str(relay_log), session_log_start=len(relay_pre.encode("utf-8"))),
                 155000,
+            )
+
+            # Gemini: structured result.usage.input_tokens > 0 wins; input_tokens == 0 falls back to bytes // 4
+            gem_log = root / "gemini.log"
+            gem_pre = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "old", "usage": {"input_tokens": 280000}}}) + "\n"
+            gem_post = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "new", "usage": {"input_tokens": 94544}}}) + "\n"
+            gem_log.write_text(gem_pre + gem_post)
+            self.assertEqual(
+                self.mod.estimate_session_tokens("gemini", str(gem_log), session_log_start=len(gem_pre.encode("utf-8"))),
+                94544,
+            )
+
+            gem_zero = root / "gemini_zero.log"
+            gem_zero.write_text(
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "R" * 400, "usage": {"input_tokens": 0}}}) + "\n"
+            )
+            self.assertEqual(
+                self.mod.estimate_session_tokens("gemini", str(gem_zero), prompt_bytes=400),
+                200,
             )
 
     def test_estimate_session_tokens_agy_excludes_duplicate_text_deltas(self):
@@ -332,6 +352,20 @@ class CompactionRolloverTests(unittest.TestCase):
             self.assertEqual(p1, p2)
             self.assertLessEqual(len(p1.encode("utf-8")), 8000)
             self.assertIn("Reply payload here.", p1)
+
+            # Single oversized Turn-1 report must still reserve separator bytes, keep [Original Brief], and preserve [New Reply]
+            reg_single_huge = {
+                "id": "t-4",
+                "brief_path": str(brief),
+                "cwd": str(repo),
+                "runs": [
+                    {"report": {"state": "DONE", "answer": "X" * 10240, "evidence": "e.py:1"}}
+                ],
+            }
+            p_single = self.mod.build_rollover_preamble(reg_single_huge, "CRITICAL REPLY INSTRUCTION")
+            self.assertLessEqual(len(p_single.encode("utf-8")), 8000)
+            self.assertIn("[Original Brief]\nImplement feature X cleanly.", p_single)
+            self.assertIn("[New Reply]\nCRITICAL REPLY INSTRUCTION", p_single)
 
 
 if __name__ == "__main__":

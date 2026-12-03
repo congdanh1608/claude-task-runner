@@ -78,7 +78,10 @@ def _read_v1_perch_settings(user_home):
             data = json.load(handle)
     except (OSError, ValueError):
         return {}
-    if not isinstance(data, dict) or data.get("version") != 1:
+    if not isinstance(data, dict):
+        return {}
+    ver = data.get("version")
+    if isinstance(ver, bool) or ver != 1:
         return {}
     return dict(data)
 
@@ -359,10 +362,10 @@ def build_rollover_preamble(reg, reply_message, workdir=None, max_bytes=ROLLOVER
     budget = max_bytes - fixed_cost
     chosen = []
 
-    # 1. Prioritize most recent turn reports (at least half of remaining budget if needed)
+    # 1. Prioritize most recent turn reports while reserving separator and brief/workspace room
     if report_blocks and budget > 64:
         rep_header = "[Prior Turns]\n"
-        rep_budget = max(budget // 2, budget - 1024) if len(report_blocks) > 1 else budget
+        rep_budget = min(budget - 2, max(budget // 2, budget - 1024))
         kept = []
         used = _utf8_len(rep_header)
         for block in reversed(report_blocks):
