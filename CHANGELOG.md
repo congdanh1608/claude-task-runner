@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.37.1
+- Faster release gate: parallel test runner scripts/run-tests.py (stdlib) and faster watchdog tests; full suite 130 s → about 15 s, same 328 tests.
+
 ## 2.37.0
 - Neon replaces Carbon: review row = Neon medium, critical row = Neon high; row hard renamed to cross (Carbon, cross-review of Neon work; --row hard still works); build/ops go to row mechanical.
 
