@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.37.0
+- Neon replaces Carbon: review row = Neon medium, critical row = Neon high; row hard renamed to cross (Carbon, cross-review of Neon work; --row hard still works); build/ops go to row mechanical.
+
 ## 2.36.2
 - Remove the retired Gemini 4 Argon model alias (--model argon now fails with a retired hint); check-sensitive accepts PLUGIN_EMAIL_ALLOW addresses.
 
