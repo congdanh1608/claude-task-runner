@@ -1,6 +1,6 @@
 {
   "name": "task-runner",
-  "version": "2.36.1",
+  "version": "2.36.2",
   "description": "Resumable worker tasks (Codex, OpenCode, Gemini)",
   "author": {
     "name": "congdanh1608"

@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.36.2
+- Remove the retired Gemini 4 Argon model alias (--model argon now fails with a retired hint); check-sensitive accepts PLUGIN_EMAIL_ALLOW addresses.
+
 ## 2.36.1
 - Route lightweight tasks away from unavailable Flash and isolate routing test state
 
