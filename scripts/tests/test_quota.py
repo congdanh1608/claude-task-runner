@@ -20,7 +20,7 @@ def format_in_zone(timestamp, zone):
     return datetime.datetime.fromtimestamp(timestamp, ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
 
 
-class QuotaTest(unittest.TestCase):
+class _QuotaTestBase(unittest.TestCase):
     def setUp(self):
         # Provider CLI calls must be explicitly mocked by each test.
         offline = mock.patch.object(quota, "subprocess", mock.Mock(wraps=subprocess))
@@ -35,6 +35,9 @@ class QuotaTest(unittest.TestCase):
             patcher = mock.patch.object(quota, name, os.path.join(state.name, filename))
             patcher.start()
             self.addCleanup(patcher.stop)
+
+
+class QuotaTest(_QuotaTestBase):
 
     def test_plain_text_columns_align_and_have_separator(self):
         rows = [
@@ -640,6 +643,113 @@ class QuotaTest(unittest.TestCase):
             ("Perch", "deepseek-flash-starter", "n/a", "n/a", "n/a", "on", "n/a (source unavailable)"),
             perch,
         )
+
+
+class QuotaCachePoolTests(_QuotaTestBase):
+    def _write_cache(self, directory, filename, payload):
+        path = os.path.join(directory, filename)
+        with open(path, "w") as handle:
+            if isinstance(payload, str):
+                handle.write(payload)
+            else:
+                json.dump(payload, handle)
+        return path
+
+    def test_gemini_reads_per_window_cache_and_respects_6h_max_age(self):
+        now = 1700000000.0
+        future_epoch = float(int((now + 3600) // 60 * 60))
+        future_str = datetime.datetime.fromtimestamp(future_epoch).astimezone().strftime("%Y-%m-%d %H:%M")
+        past_epoch = float(int((now - 120) // 60 * 60))
+        past_str = datetime.datetime.fromtimestamp(past_epoch).astimezone().strftime("%Y-%m-%d %H:%M")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_cache(tmp, "agy-quota.json", {
+                "at": now - 60,
+                "rows": [
+                    ["Gemini", "agy", "45%", "5h", future_str, "on", "agy /quota"],
+                    ["Gemini", "agy", "80%", "weekly", "n/a", "on", "agy /quota"],
+                    ["Gemini", "agy", "nan%", "weekly", "n/a", "on", "agy /quota"],
+                    ["agy-3p", "Claude and GPT models", "5%", "5h", "n/a", "on", "agy /quota"],
+                ],
+            })
+            windows = quota.read_cached_pool_windows("gemini", cache_dir=tmp, now=now)
+            self.assertEqual({
+                "5h": {"left": 45.0, "reset": False, "reset_at": future_epoch},
+                "weekly": {"left": 80.0, "reset": False, "reset_at": None},
+            }, windows)
+
+            # Past local-time reset_at <= now marks window reset with 100.0 left
+            self._write_cache(tmp, "agy-quota.json", {
+                "at": now - 60,
+                "rows": [
+                    ["Gemini", "agy", "10%", "5h", past_str, "on", "agy /quota"],
+                ],
+            })
+            self.assertEqual({
+                "5h": {"left": 100.0, "reset": True, "reset_at": past_epoch},
+            }, quota.read_cached_pool_windows("gemini", cache_dir=tmp, now=now))
+
+            # Cache older than AGY_CACHE_MAX_AGE (6h) returns {}
+            self._write_cache(tmp, "agy-quota.json", {
+                "at": now - quota.AGY_CACHE_MAX_AGE - 1,
+                "rows": [["Gemini", "agy", "45%", "5h", future_str, "on", "agy /quota"]],
+            })
+            self.assertEqual({}, quota.read_cached_pool_windows("gemini", cache_dir=tmp, now=now))
+
+        with tempfile.TemporaryDirectory() as empty_tmp:
+            self.assertEqual({}, quota.read_cached_pool_windows("gemini", cache_dir=empty_tmp, now=now))
+
+    def test_codex_reads_per_window_cache_handles_reset_and_stale_zero(self):
+        now = 1700000000.0
+        future_epoch = now + 3600
+        past_epoch = now - 120
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_cache(tmp, "codex-quota.json", {
+                "at": now - 30,
+                "limits": {
+                    "primary": {"used_percent": 75.0, "window_minutes": 300, "resets_at": future_epoch},
+                    "secondary": {"used_percent": 30.0, "window_minutes": 10080, "resets_at": past_epoch},
+                },
+            })
+            self.assertEqual({
+                "5h": {"left": 25.0, "reset": False, "reset_at": future_epoch},
+                "weekly": {"left": 100.0, "reset": True, "reset_at": past_epoch},
+            }, quota.read_cached_pool_windows("codex", cache_dir=tmp, now=now))
+
+            # Stale 0% reading (age >= FRESH_READING_SECONDS, reset_at > now) is omitted
+            self._write_cache(tmp, "codex-quota.json", {
+                "at": now - quota.FRESH_READING_SECONDS,
+                "limits": {
+                    "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": future_epoch},
+                    "secondary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": future_epoch},
+                },
+            })
+            self.assertEqual({
+                "weekly": {"left": 80.0, "reset": False, "reset_at": future_epoch},
+            }, quota.read_cached_pool_windows("codex", cache_dir=tmp, now=now))
+
+            # Fresh 0% reading (age < FRESH_READING_SECONDS) is returned
+            self._write_cache(tmp, "codex-quota.json", {
+                "at": now - (quota.FRESH_READING_SECONDS - 1),
+                "limits": {
+                    "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": future_epoch},
+                },
+            })
+            self.assertEqual({
+                "5h": {"left": 0.0, "reset": False, "reset_at": future_epoch},
+            }, quota.read_cached_pool_windows("codex", cache_dir=tmp, now=now))
+
+    def test_never_spawns_live_cli_even_when_cache_missing(self):
+        now = 1700000000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual({}, quota.read_cached_pool_windows("gemini", cache_dir=tmp, now=now))
+            self.assertEqual({}, quota.read_cached_pool_windows("codex", cache_dir=tmp, now=now))
+            self._write_cache(tmp, "agy-quota.json", "{not valid json")
+            self._write_cache(tmp, "codex-quota.json", "{not valid json")
+            self.assertEqual({}, quota.read_cached_pool_windows("gemini", cache_dir=tmp, now=now))
+            self.assertEqual({}, quota.read_cached_pool_windows("codex", cache_dir=tmp, now=now))
+            self.assertEqual(0, quota.subprocess.run.call_count)
 
 
 if __name__ == "__main__":

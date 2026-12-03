@@ -35,9 +35,9 @@ Verify that a worker CLI is correctly installed and authenticated:
 task test <worker> [<worker> ...] [--resume] [--verbose]
 ```
 
-- You must explicitly specify worker names (e.g. `task test flash`, `task test luna sol`). It never runs all workers automatically.
-- Valid worker names: `luna`, `sol`, `chatanywhere`, `flash`, `hydrogen`, `carbon`, `carbon-high`, `sonnet`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay`.
-- CLI names map to their default model: `codex` -> `luna`, `opencode` -> `deepseek`, `gemini` -> `flash`, `perch` -> `perch-deepseek`, `relay` -> `relay-sonnet`.
+- You must explicitly specify worker names (e.g. `task test hydrogen-low`, `task test luna sol`). It never runs all workers automatically.
+- Valid worker names: `luna`, `sol`, `chatanywhere`, `hydrogen-low`, `hydrogen`, `hydrogen-high`, `carbon`, `carbon-high`, `neon-medium`, `neon`, `sonnet`, `deepseek`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay`.
+- CLI names map to their default model: `codex` -> `luna`, `opencode` -> `deepseek`, `gemini` -> `hydrogen-low`, `perch` -> `perch-deepseek`, `relay` -> `relay-sonnet`.
 - Naming a worker that is currently turned off still runs the test and reports `(switch: off)`. This allows you to verify a worker before enabling it.
 - Each test runs in an isolated temporary directory and registry without touching real project tasks.
 - By default, a test runs a single turn. Adding `--resume` runs two turns to verify that session resumption works.
@@ -46,16 +46,15 @@ task test <worker> [<worker> ...] [--resume] [--verbose]
 ## Workers and Models
 
 - **`gemini`** (CLI: `agy`):
-  - `flash` (`gemini-3.8-flash-high` for `inventory` / `gemini-3.8-flash-medium` for `search`): Documentation, search, repo inventory, read-only chores.
-  - `hydrogen` (`gemini-4-hydrogen-medium`): Code changes, small features; `hydrogen-low` for docs, ops, renames; `hydrogen-high` for hard code (row `deep`).
+  - `hydrogen` (`gemini-4-hydrogen-medium`): Code changes, small features; `hydrogen-low` for search, inventory, docs, ops, renames; `hydrogen-high` for hard code (row `deep`).
   - `carbon` (`gemini-4-carbon-low`): Cross-reviews of anything Neon wrote (specs, plans, `critical`/`escalate` diffs; row `cross`).
   - `carbon-high` (`gemini-4-carbon-high`): Pinned-only model on Gemini (sits in no row).
   - `neon-medium` (`gemini-4-neon-medium`): Code diff reviews for Hydrogen, Luna, or DeepSeek (row `review`).
-  - `neon` (`gemini-4-neon-high`): Spec/plan writing and risky changes (row `critical`), hard bugs and implementer FAIL escalation (row `escalate`); costly.
+  - `neon` (`gemini-4-neon-high`): Spec/plan writing and risky changes (row `critical`), hard bugs and implementer FAIL escalation (row `escalate`), and L1 coordination (row `coordinate`); costly.
   - `sonnet` (`claude-sonnet-5-5-medium`): Pinned-only model on Gemini.
 - **`codex`** (CLI: `codex`):
   - `luna` (`gpt-6-luna`): Standalone builds, test suites, multi-branch merges, ops, deployments.
-  - `sol` (`gpt-6.1-sol`): Hard debugging, complex logic, concurrency.
+  - `sol` (`gpt-6.1-sol`): Hard debugging, complex logic, concurrency, and L1 coordination fallback (row `coordinate`).
 - **`opencode`** (CLI: `opencode`):
   - `deepseek` (`opencode-go/deepseek-v4.1-flash`): General code and mechanical edits.
   - `deepseek-free` (`opencode/deepseek-v4.1-flash-free`): Free tier on OpenCode.
@@ -69,8 +68,8 @@ When one or more CLIs are turned off:
 | Turned Off | Code, Review, Cross, Mechanical Rows Run On | Search, Inventory Rows Run On |
 |---|---|---|
 | Gemini | Codex (Luna, Sol), then OpenCode (code: Luna, DeepSeek) | Luna, then DeepSeek |
-| Codex | Gemini (Hydrogen low/medium/high, Carbon, Neon medium/high), then OpenCode | Flash |
-| OpenCode | Gemini, then Codex | Flash |
+| Codex | Gemini (Hydrogen low/medium/high, Carbon, Neon medium/high), then OpenCode | DeepSeek, then Hydrogen low |
+| OpenCode | Gemini, then Codex | Luna, then Hydrogen low |
 | Gemini + Codex | OpenCode (DeepSeek) | DeepSeek |
 | All three | Claude subagents (if configured) | Ask user |
 
@@ -106,3 +105,12 @@ The following workers are optional or run only when explicitly named (`--pinned`
 - Credentials are read from macOS Keychain item `task-chatanywhere-key` or from the command configured in `TASK_CHATANYWHERE_KEY_CMD`.
 - Rate limits: 100 requests/day and 50k points/week. On quota limit, it is skipped for the remainder of the UTC day.
 - Test via `task test chatanywhere`.
+
+## Per-Adapter Compaction Config
+
+All five worker adapters (`codex`, `opencode`, `gemini`, `perch`, `relay`) target 250k tokens (or ~80% of smaller context windows) using isolated per-task or state-dir config without mutating user global settings:
+- `codex` / `chatanywhere`: `-c model_auto_compact_token_limit=250000` (`217600` for `chatanywhere`).
+- `opencode`: `OPENCODE_CONFIG_CONTENT` with `compaction.auto=true` and `prune=true`.
+- `perch`: isolated `<workers_state_dir>/perch-settings/sessions` (`PERCH_CLI_CONFIG_PATH`).
+- `relay`: `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (`250000` default; `160000` for `relay-haiku`).
+- `gemini`: `agy conversations compact` gate with deterministic fresh-session rollover fallback.

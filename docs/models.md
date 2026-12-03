@@ -22,8 +22,8 @@ Each row lists model aliases in priority order (first = preferred). Default `--t
 
 | Row | Ordered model aliases (CLI: model ID) | Default `--stall` | Default `--effort` |
 | --- | --- | --- | --- |
-| `search` | 1. `flash` (`gemini`: `gemini-3.8-flash-medium`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `180`s (`flash`, `luna`, `deepseek`)<br>`300`s (`chatanywhere`) | `None` (Codex uses its config default; ignored by Gemini/OpenCode) |
-| `inventory` | 1. `flash` (`gemini`: `gemini-3.8-flash-high`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `180`s (`flash`, `luna`, `deepseek`)<br>`300`s (`chatanywhere`) | `None` |
+| `search` | 1. `luna` (`codex`: `gpt-6-luna`)<br>2. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>3. `hydrogen-low` (`gemini`: `gemini-4-hydrogen-low`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `180`s (`luna`, `deepseek`)<br>`300`s (`hydrogen-low`, `chatanywhere`) | `None` (Codex uses its config default; ignored by Gemini/OpenCode) |
+| `inventory` | 1. `luna` (`codex`: `gpt-6-luna`)<br>2. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>3. `hydrogen-low` (`gemini`: `gemini-4-hydrogen-low`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `180`s (`luna`, `deepseek`)<br>`300`s (`hydrogen-low`, `chatanywhere`) | `None` |
 | `mechanical` | 1. `hydrogen-low` (`gemini`: `gemini-4-hydrogen-low`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `300`s (`hydrogen-low`, `chatanywhere`)<br>`180`s (`luna`, `deepseek`) | Codex `low` (Gemini: in the model name; OpenCode: none) |
 | `code` | 1. `hydrogen` (`gemini`: `gemini-4-hydrogen-medium`)<br>2. `luna` (`codex`: `gpt-6-luna`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`)<br>4. `chatanywhere` (`codex`: `gpt-6-luna`) | `300`s (`hydrogen`, `chatanywhere`)<br>`180`s (`luna`, `deepseek`) | Codex `medium` (Gemini: in the model name; OpenCode: none) |
 | `review` | 1. `neon-medium` (`gemini`: `gemini-4-neon-medium`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `luna` (`codex`: `gpt-6-luna`)<br>4. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`) | `300`s (`neon-medium`, `sol`)<br>`180`s (`luna`, `deepseek`) | Codex `medium` (Gemini: in the model name; OpenCode: none) |
@@ -31,6 +31,7 @@ Each row lists model aliases in priority order (first = preferred). Default `--t
 | `critical` | 1. `neon` (`gemini`: `gemini-4-neon-high`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`) | `300`s (`neon`, `sol`)<br>`180`s (`deepseek`) | Codex `high` (Gemini: in the model name; OpenCode: none) |
 | `escalate` | 1. `neon` (`gemini`: `gemini-4-neon-high`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`) | `300`s (`neon`, `sol`)<br>`180`s (`deepseek`) | Codex `high` (Gemini: in the model name; OpenCode: none) |
 | `cross` | 1. `carbon` (`gemini`: `gemini-4-carbon-low`)<br>2. `sol` (`codex`: `gpt-6.1-sol`)<br>3. `luna` (`codex`: `gpt-6-luna`)<br>4. `deepseek` (`opencode`: `opencode-go/deepseek-v4.1-flash`) | `300`s (`carbon`, `sol`)<br>`180`s (`luna`, `deepseek`) | Codex `medium` (Gemini: in the model name; OpenCode: none) |
+| `coordinate` | 1. `neon` (`gemini`: `gemini-4-neon-high`)<br>2. `sol` (`codex`: `gpt-6.1-sol`) | `300`s (`neon`, `sol`) | Codex `high` (Gemini: in the model name; no OpenCode tail) |
 
 ## How `task start` and `task resolve` Pick a Model
 
@@ -51,8 +52,8 @@ When one or more CLIs are disabled via `task off <cli>` (see [docs/workers.md](w
 | Turned Off | `code`, `deep`, `review`, `cross`, `critical`, `escalate`, `mechanical` Rows Run On | `search`, `inventory` Rows Run On |
 | --- | --- | --- |
 | Gemini | Codex (`luna`, `sol`), then OpenCode (`code`: `luna`, `deepseek`) | `luna`, then `deepseek` |
-| Codex | Gemini (`hydrogen`, `hydrogen-low`, `hydrogen-high`, `carbon`, `neon`, `neon-medium`), then OpenCode | `flash` |
-| OpenCode | Gemini, then Codex | `flash` |
+| Codex | Gemini (`hydrogen`, `hydrogen-low`, `hydrogen-high`, `carbon`, `neon`, `neon-medium`), then OpenCode | `deepseek`, then `hydrogen-low` |
+| OpenCode | Gemini, then Codex | `luna`, then `hydrogen-low` |
 | Gemini + Codex | OpenCode (`deepseek`) | `deepseek` |
 | All three | Claude subagents (if configured) | Ask user |
 
@@ -116,3 +117,9 @@ These aliases belong to no automated row and are never selected by `--row` or ro
    `luna` and `sol` run on `codex`, so the first enabled alias left in `code` is `deepseek` (`opencode`).
 
 Turning only `codex` off leaves `task resolve code` at `gemini - hydrogen`, because `hydrogen` comes first and runs on `gemini`.
+
+## Coordinator, Cross-Model Review, and Compaction Rules
+
+- **L2 row ceiling (`L2_ALLOWED_ROWS`):** L1 coordinators (`TASK_DEPTH == 1`) may only dispatch `search`, `inventory`, `mechanical`, `code`, `deep`, and `review`. `critical`, `escalate`, `cross`, and `coordinate` are blocked at depth 1.
+- **Cross-model review (`MODEL_FAMILY` + `--review-of`):** When `--review-of <impl-id>` is passed, `task` resolves the reviewer from `MODEL_FAMILY` so it differs from the implementer's model family.
+- **Context compaction:** All worker adapters target 250k (`250000`) tokens (or ~80% of smaller context windows, e.g. `217600` for `chatanywhere` and `160000` for `relay-haiku`).

@@ -2,6 +2,7 @@ import importlib.util
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -89,22 +90,50 @@ class RunTestsRunnerTests(unittest.TestCase):
         self.assertIn("sample_pass.DoesNotExist", proc.stdout)
 
     def test_only_preserves_timing_lane_and_registers_coordinator_lifecycle(self):
+        import concurrent.futures
+        from unittest import mock
+
         mod = _load_runner_module()
         self.assertIn("test_task.CoordinatorLifecycleTests", mod.TIMING_SENSITIVE_CLASSES)
 
         _, units, failed = mod.discover_units(str(FIXTURE_DIR), pattern="sample_pass.py")
         self.assertEqual(failed, [])
-        filtered = [(n, t) for n, t in units if mod.unit_class_name(n) == "sample_pass.BetaTests"]
-        self.assertEqual(len(filtered), 1)
+        filtered = [
+            (n, t) for n, t in units
+            if mod.unit_class_name(n) in ("sample_pass.AlphaTests", "sample_pass.BetaTests")
+        ]
+        self.assertEqual(len(filtered), 2)
+
+        pool_max_workers = []
+        real_executor = concurrent.futures.ThreadPoolExecutor
+
+        def tracking_executor(*args, **kwargs):
+            pool_max_workers.append(kwargs.get("max_workers"))
+            return real_executor(*args, **kwargs)
 
         orig_timing = set(mod.TIMING_SENSITIVE_CLASSES)
         try:
             mod.TIMING_SENSITIVE_CLASSES.add("sample_pass.BetaTests")
-            results = mod._execute_units(str(RUNNER), str(FIXTURE_DIR), filtered, jobs=2, timeout_sec=30)
+            with mock.patch.object(mod.concurrent.futures, "ThreadPoolExecutor", side_effect=tracking_executor):
+                results = mod._execute_units(str(RUNNER), str(FIXTURE_DIR), filtered, jobs=4, timeout_sec=30)
         finally:
             mod.TIMING_SENSITIVE_CLASSES.clear()
             mod.TIMING_SENSITIVE_CLASSES.update(orig_timing)
 
-        self.assertEqual(len(results), 1)
-        self.assertTrue(results[0]["passed"], results[0])
-        self.assertEqual(results[0]["run"], 1)
+        self.assertEqual([1, 2], pool_max_workers)
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(r["passed"] for r in results), results)
+
+    def test_only_reports_import_error_when_discovery_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = pathlib.Path(tmp) / "test_broken.py"
+            broken.write_text("raise RuntimeError('boom on import')\n")
+            proc = subprocess.run(
+                [sys.executable, str(RUNNER), "-s", tmp, "-p", "test_broken.py", "--only", "test_broken.BrokenTests"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertNotEqual(proc.returncode, 0)
+        combined = proc.stdout + proc.stderr
+        self.assertIn("test_broken.BrokenTests", combined)
+        self.assertIn("boom on import", combined)
