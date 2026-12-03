@@ -1,6 +1,6 @@
 # How Tasks Are Assigned to Models
 
-`task` routes work through nine task rows (`search`, `inventory`, `mechanical`, `code`, `deep`, `review`, `cross`, `critical`, `escalate`). Each row defines an ordered list of model aliases in `scripts/task.py`, ordered by default priority: **Gemini -> Codex -> OpenCode** (`chatanywhere` last).
+`task` routes work through ten task rows (`search`, `inventory`, `mechanical`, `code`, `deep`, `review`, `cross`, `critical`, `escalate`, `coordinate`). Each row defines an ordered list of model aliases in `scripts/task.py`, ordered by default priority: **Gemini -> Codex -> OpenCode** (`search` and `inventory` use **Codex -> OpenCode -> Gemini**; `chatanywhere` last).
 
 ## Task Rows
 
@@ -15,10 +15,11 @@
 | `cross` | Review of anything Neon wrote: specs, plans, or diffs from `critical`/`escalate` tasks (Carbon low, Codex medium). |
 | `critical` | Writing specs and plans, and risky changes (prod, migration, payments, auth) (Neon high, Codex high). |
 | `escalate` | Hard bugs (async, concurrency, sync) and any implementer FAIL. Neon high is costly, so it is never a default (Codex high). |
+| `coordinate` | L1 coordinator sessions that plan and delegate bounded L2 worker trees (`--detach`, `task wait`, `task kill`) (Neon high, Sol high). |
 
 ## Row-to-Model Table
 
-Each row lists model aliases in priority order (first = preferred). Default `--timeout` is `1800` seconds on `task start` (and half of the task's timeout, minimum `1`s, on `task reply`); default `--cmd-stall` is `1800` seconds.
+Each row lists model aliases in priority order (first = preferred). Default `--timeout` is `3600` seconds for `coordinate` and `1800` seconds for other rows on `task start` (and half of the task's timeout, minimum `1`s, on `task reply`); default `--cmd-stall` is `1800` seconds.
 
 | Row | Ordered model aliases (CLI: model ID) | Default `--stall` | Default `--effort` |
 | --- | --- | --- | --- |

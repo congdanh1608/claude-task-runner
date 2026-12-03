@@ -36,7 +36,7 @@ task test <worker> [<worker> ...] [--resume] [--verbose]
 ```
 
 - You must explicitly specify worker names (e.g. `task test hydrogen-low`, `task test luna sol`). It never runs all workers automatically.
-- Valid worker names: `luna`, `sol`, `chatanywhere`, `hydrogen-low`, `hydrogen`, `hydrogen-high`, `carbon`, `carbon-high`, `neon-medium`, `neon`, `sonnet`, `deepseek`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay`.
+- Valid worker names: `luna`, `sol`, `chatanywhere`, `hydrogen-low`, `hydrogen`, `hydrogen-high`, `carbon`, `carbon-high`, `neon-medium`, `neon`, `sonnet`, `deepseek`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay` (plus legacy alias `flash`).
 - CLI names map to their default model: `codex` -> `luna`, `opencode` -> `deepseek`, `gemini` -> `hydrogen-low`, `perch` -> `perch-deepseek`, `relay` -> `relay-sonnet`.
 - Naming a worker that is currently turned off still runs the test and reports `(switch: off)`. This allows you to verify a worker before enabling it.
 - Each test runs in an isolated temporary directory and registry without touching real project tasks.
@@ -110,7 +110,7 @@ The following workers are optional or run only when explicitly named (`--pinned`
 
 All five worker adapters (`codex`, `opencode`, `gemini`, `perch`, `relay`) target 250k tokens (or ~80% of smaller context windows) using isolated per-task or state-dir config without mutating user global settings:
 - `codex` / `chatanywhere`: `-c model_auto_compact_token_limit=250000` (`217600` for `chatanywhere`).
-- `opencode`: `OPENCODE_CONFIG_CONTENT` with `compaction.auto=true` and `prune=true`.
-- `perch`: isolated `<workers_state_dir>/perch-settings/sessions` (`PERCH_CLI_CONFIG_PATH`).
-- `relay`: `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (`250000` default; `160000` for `relay-haiku`).
+- `opencode`: `opencode run --standalone` with `OPENCODE_CONFIG_CONTENT` setting `compaction.auto=true`, `buffer`, and `keep.tokens=15000`.
+- `perch`: `PERCH_CLI_SETTINGS_DIR` pointing to `<workers_state_dir>/perch-settings` (`cli-settings.json` with `autoCompactPercent: 80`; task-managed sessions under `<workers_state_dir>/perch-settings/sessions`).
+- `relay`: CLI flag `--autocompact 250000` (`160000` for `relay-haiku` via `RELAY_AUTOCOMPACT_TOKENS`).
 - `gemini`: `agy conversations compact` gate with deterministic fresh-session rollover fallback.

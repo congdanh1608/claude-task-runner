@@ -117,7 +117,7 @@ Send a follow-up message to an existing worker session (maximum 2 replies per ta
 **Syntax**
 
 ```text
-task reply <id> <message> [--timeout TIMEOUT] [--stall STALL] [--cmd-stall CMD_STALL] [--watch WATCH]
+task reply <id> <message> [--timeout TIMEOUT] [--stall STALL] [--cmd-stall CMD_STALL] [--watch WATCH] [--detach]
 ```
 
 **Flags**
@@ -128,6 +128,7 @@ task reply <id> <message> [--timeout TIMEOUT] [--stall STALL] [--cmd-stall CMD_S
 | `--stall` | Per-alias default (`180`, `300`, or `900`) | Seconds without activity before watchdog kill (positive integer). |
 | `--cmd-stall` | Task's saved `cmd_stall` (`1800`) | Watchdog command-stall threshold in seconds (positive integer). |
 | `--watch` | Appended to task's `watch_paths` | Additional path(s) to monitor for activity. Repeatable. |
+| `--detach` | `false` | Depth-1 only: resume an L2 child asynchronously and return immediately. |
 
 **Example**
 
@@ -193,6 +194,13 @@ task wait <id> [<id> ...] [--any] [--timeout TIMEOUT]
 
 Block until all (or `--any`) listed detached L2 tasks finish, then print status summaries and exit with the aggregated state.
 
+**Output and exit code**
+
+- Prints `60`s `stderr` heartbeats while waiting.
+- Exit `2` on usage/scope errors (e.g., `TASK_DEPTH >= 2`).
+- Exit `5` on `--timeout` expiration without `--any`.
+- Otherwise aggregates finished child states with precedence `4` (`QUOTA`) > `1` (`FAIL`) > `3` (`NEED-INPUT`) > `0` (`DONE`).
+
 ### `task kill`
 
 ```text
@@ -201,20 +209,19 @@ task kill <id> [<id> ...]
 
 Terminate one or more running tasks (and any detached L2 children).
 
+**Output and exit code**
+
+- Depth-2 callers are forbidden (exit `2`); depth-1 callers may kill their own children only (exit `2` otherwise).
+- Idempotent no-op on non-`RUNNING` tasks (exit `0`).
+
 ### `task resolve`
 
-```text
-task resolve <row> [--review-of IMPL_ID]
-```
-
-Resolve `<row>` (including `task resolve <row> --review-of <impl-id>`) to `{cli} - {model}`.
-
-Show which worker CLI and model alias would be selected for a given row based on current switches and quota state.
+Show which worker CLI and model alias would be selected for a given row based on current switches and quota state (including `task resolve <row> --review-of <impl-id>`).
 
 **Syntax**
 
 ```text
-task resolve {code,cross,inventory,mechanical,review,search}
+task resolve {code,coordinate,critical,cross,deep,escalate,inventory,mechanical,review,search} [--review-of IMPL_ID]
 ```
 
 **Example**
@@ -309,7 +316,7 @@ Run a quick smoke test against one or more named workers in an isolated temporar
 task test <worker> [<worker> ...] [--resume] [--verbose]
 ```
 
-Valid `<worker>` names: `luna`, `sol`, `chatanywhere`, `hydrogen-low`, `hydrogen`, `hydrogen-high`, `carbon`, `carbon-high`, `neon-medium`, `neon`, `sonnet`, `deepseek`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay`.
+Valid `<worker>` names: `luna`, `sol`, `chatanywhere`, `hydrogen-low`, `hydrogen`, `hydrogen-high`, `carbon`, `carbon-high`, `neon-medium`, `neon`, `sonnet`, `deepseek`, `codex`, `opencode`, `gemini`, `perch`, `perch-deepseek`, `deepseek-free`, `relay-sonnet`, `relay-haiku`, `relay-opus`, `relay` (plus legacy alias `flash`).
 
 **Flags**
 

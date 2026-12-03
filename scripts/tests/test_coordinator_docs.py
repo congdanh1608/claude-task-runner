@@ -84,6 +84,7 @@ class ReferenceDocsTests(unittest.TestCase):
             self.assertIn(snippet, text, f"Missing {snippet!r} in docs/commands.md")
         for alias in ("deepseek", "hydrogen-low", "hydrogen-high", "neon", "neon-medium", "carbon-high"):
             self.assertIn(alias, text, f"Missing TEST_ALIASES entry {alias!r} in docs/commands.md")
+        self.assertNotIn("task resolve {code,cross,inventory,mechanical,review,search}", text)
 
     def test_models_md_synced(self):
         text = (REPO_ROOT / "docs" / "models.md").read_text(encoding="utf-8")
@@ -106,11 +107,14 @@ class ReferenceDocsTests(unittest.TestCase):
             "`gemini` -> `hydrogen-low`",
             "coordinate",
             "perch-settings/sessions",
+            "PERCH_CLI_SETTINGS_DIR",
+            "--autocompact",
+            "keep.tokens",
             "250k",
+            "legacy alias `flash`",
         ]
         for snippet in required:
             self.assertIn(snippet, text, f"Missing {snippet!r} in docs/workers.md")
-        self.assertNotIn("`flash`", text)
 
 
 if __name__ == "__main__":
