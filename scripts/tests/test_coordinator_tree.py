@@ -149,11 +149,15 @@ class TreeSidecarAndBudgetTests(unittest.TestCase):
         )
         self.assertIn("codex", blocked)
 
-        # Case 3: Window reset=True updates baseline[w] = 100.0 so no false delta block
-        tree_data = {"quota_baseline": {"gemini": {"5h": 30.0}}}
+        # Case 3: Window reset=True updates baseline[w] = 100.0 so no false delta block;
+        # corrupt non-dict quota_baseline[provider] and bool/nan left values are tolerated safely.
+        tree_data = {"quota_baseline": {"gemini": "corrupt", "codex": {"5h": 80.0}}}
         blocked = task_tree.blocked_tree_providers(
             tree_data,
-            lambda p: {"5h": {"left": 100.0, "reset": True}} if p == "gemini" else {},
+            lambda p: {
+                "5h": {"left": 100.0, "reset": True},
+                "weekly": {"left": True, "reset": False},
+            } if p == "gemini" else {"5h": {"left": float("nan"), "reset": False}},
         )
         self.assertEqual({}, blocked)
         self.assertEqual(100.0, tree_data["quota_baseline"]["gemini"]["5h"])

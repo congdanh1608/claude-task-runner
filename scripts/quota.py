@@ -691,9 +691,12 @@ def _read_cached_gemini_windows(cache_dir: str, now_epoch: float) -> Dict[str, D
         if row[0] != "Gemini" or row[3] not in ("5h", "weekly"):
             continue
         try:
-            left = max(0.0, min(100.0, float(str(row[2]).rstrip("%"))))
+            raw_left = float(str(row[2]).rstrip("%"))
         except ValueError:
             continue
+        if not is_finite_number(raw_left):
+            continue
+        left = max(0.0, min(100.0, raw_left))
         reset_at = _parse_local_reset(row[4])
         reset = reset_at is not None and reset_at <= now_epoch
         if reset:
@@ -736,7 +739,7 @@ def _read_cached_codex_windows(cache_dir: str, now_epoch: float) -> Dict[str, Di
 
 def read_cached_pool_windows(provider, cache_dir=None, now=None) -> Dict[str, Dict[str, object]]:
     """Read per-window cached quota for a provider without spawning any live CLI."""
-    resolved_dir = cache_dir or os.path.join(os.environ.get("HOME", HOME), ".claude/state")
+    resolved_dir = cache_dir or os.path.join(os.environ.get("HOME") or HOME, ".claude/state")
     now_epoch = time.time() if now is None else float(now)
     if provider == "gemini":
         return _read_cached_gemini_windows(resolved_dir, now_epoch)

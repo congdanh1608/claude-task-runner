@@ -668,6 +668,7 @@ class QuotaCachePoolTests(_QuotaTestBase):
                 "rows": [
                     ["Gemini", "agy", "45%", "5h", future_str, "on", "agy /quota"],
                     ["Gemini", "agy", "80%", "weekly", "n/a", "on", "agy /quota"],
+                    ["Gemini", "agy", "nan%", "weekly", "n/a", "on", "agy /quota"],
                     ["agy-3p", "Claude and GPT models", "5%", "5h", "n/a", "on", "agy /quota"],
                 ],
             })

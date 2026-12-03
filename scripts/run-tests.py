@@ -307,6 +307,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 file=sys.stderr,
                 flush=True,
             )
+            for case in failed_cases:
+                output = _run_failed_discovery_case(case).get("output")
+                if output:
+                    print(output, file=sys.stderr, flush=True)
             return 1
         units = [(name, tids) for name, tids in units if unit_class_name(name) in requested]
         failed_cases = []

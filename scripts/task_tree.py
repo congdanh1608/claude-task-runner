@@ -4,6 +4,7 @@ import contextlib
 import datetime
 import fcntl
 import json
+import math
 import os
 import tempfile
 import time
@@ -78,6 +79,14 @@ def read_tree(state_dir: str, l1_id: str) -> Optional[Dict[str, object]]:
         return None
 
 
+def _is_finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
 def init_tree(
     state_dir: str,
     l1_id: str,
@@ -91,7 +100,7 @@ def init_tree(
             snap = {
                 win: float(info["left"])
                 for win, info in windows.items()
-                if isinstance(info, dict) and isinstance(info.get("left"), (int, float))
+                if isinstance(info, dict) and _is_finite_number(info.get("left"))
             }
             if snap:
                 baseline[provider] = snap
@@ -213,9 +222,12 @@ def blocked_tree_providers(
         windows = quota_reader(provider) or {}
         if not windows:
             continue
-        prov_base = baseline.setdefault(provider, {})
+        prov_base = baseline.get(provider)
+        if not isinstance(prov_base, dict):
+            prov_base = {}
+            baseline[provider] = prov_base
         for win_name, info in windows.items():
-            if not isinstance(info, dict) or not isinstance(info.get("left"), (int, float)):
+            if not isinstance(info, dict) or not _is_finite_number(info.get("left")):
                 continue
             left = float(info["left"])
             if info.get("reset"):
