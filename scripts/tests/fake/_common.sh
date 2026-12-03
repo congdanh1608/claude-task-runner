@@ -10,6 +10,10 @@ fake_main() {
   printf '%s\0' "$@" > "$FAKE_DIR/argv.$n"
   pwd > "$FAKE_DIR/cwd.$n"
   printf '%s' "${TASK_RUNNER_ROLE:-}" > "$FAKE_DIR/role.$n"
+  printf '%s' "${TASK_DEPTH:-}" > "$FAKE_DIR/depth.$n"
+  printf '%s' "${TASK_PARENT_ID:-}" > "$FAKE_DIR/parent_id.$n"
+  printf '%s' "${TASK_PARENT_PID:-}" > "$FAKE_DIR/parent_pid.$n"
+  printf '%s' "${TASK_REPO_ROOT:-}" > "$FAKE_DIR/repo_root.$n"
   mode="${FAKE_MODE:-ok}"
   case "$mode" in
     quota_free) case "$*" in *-free*) mode=quota ;; *) mode=ok ;; esac ;;

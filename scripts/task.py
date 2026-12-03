@@ -1070,9 +1070,14 @@ def _kill_worker(root_pid, tracked=()):
             pass
 
 
+_SNAPSHOT_SKIP = frozenset({
+    ".git", "node_modules", "build", "dist", "target", ".next", ".dart_tool",
+    ".worktrees", ".task", ".progress",
+})
+
+
 def _worktree_snapshot(root, max_entries=20000, max_seconds=0.25):
     """Map bounded worktree file mtimes; return None on either cap."""
-    skip = {".git", "node_modules", "build", "dist", "target", ".next", ".dart_tool"}
     snapshot = {}
     started = time.monotonic()
     entries = 0
@@ -1081,7 +1086,7 @@ def _worktree_snapshot(root, max_entries=20000, max_seconds=0.25):
             entries += len(dirs) + len(files)
             if entries > max_entries or time.monotonic() - started > max_seconds:
                 return None
-            dirs[:] = [name for name in dirs if name not in skip]
+            dirs[:] = [name for name in dirs if name not in _SNAPSHOT_SKIP]
             for name in files:
                 if time.monotonic() - started > max_seconds:
                     return None
@@ -1137,12 +1142,17 @@ class _SnapshotPoller:
             self.running = False
 
 
+def _is_skipped_porcelain(line):
+    path = line[3:].strip().strip('"')
+    return path.split("/", 1)[0] in _SNAPSHOT_SKIP
+
+
 def _salvage_files(root, baseline):
     try:
         result = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True,
                                 text=True, timeout=5)
         if result.returncode == 0:
-            rows = result.stdout.splitlines()
+            rows = [row for row in result.stdout.splitlines() if not _is_skipped_porcelain(row)]
             return rows[:200], len(rows) > 200
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -1151,7 +1161,7 @@ def _salvage_files(root, baseline):
     if baseline is None:
         return ["(baseline unavailable: worktree scan exceeded its bound)"], False
     for current, dirs, files in os.walk(root):
-        dirs[:] = [name for name in dirs if name not in {".git", "node_modules", "build", "dist", "target", ".next", ".dart_tool"}]
+        dirs[:] = [name for name in dirs if name not in _SNAPSHOT_SKIP]
         entries += len(dirs) + len(files)
         if entries > 20000:
             return rows[:200], True
@@ -1404,6 +1414,9 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
         argv = build_argv(worker, reg["model"], work_dir(reg), reg.get("session"), message, start,
                           reg.get("effort"), bool(reg.get("worktree")), reg.get("alias"))
         child_env = None
+        repo_root = resolve_repo_root(work_dir(reg))
+        if repo_root is not None:
+            child_env = {"TASK_REPO_ROOT": repo_root}
         if reg.get("alias") == CHATANYWHERE:
             key_cmd = os.environ.get("TASK_CHATANYWHERE_KEY_CMD")
             command = shlex.split(key_cmd) if key_cmd else ["security", "find-generic-password", "-s",
@@ -1415,7 +1428,7 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
             key = result.stdout.strip() if result and result.returncode == 0 else ""
             if not key:
                 return finish(reg, "FAIL", {"state": "FAIL", "answer": "chatanywhere key unavailable in Keychain"})
-            child_env = {"CHATANYWHERE_API_KEY": key}
+            child_env = dict(child_env or {}, CHATANYWHERE_API_KEY=key)
             _REDACTION_VALUES.add(key)
         if worker == "relay":
             base_url = os.environ.get("RELAY_BASE_URL", "").strip()
@@ -1430,8 +1443,9 @@ def execute(reg, message, start, timeout, stall, cmd_stall=1800):
             key = result.stdout.strip() if result and result.returncode == 0 else ""
             if not key:
                 return finish(reg, "FAIL", {"state": "FAIL", "answer": "relay authentication key unavailable in Keychain"})
-            child_env = {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_AUTH_TOKEN": key,
-                         "CLAUDE_CONFIG_DIR": os.path.join(os.environ.get("HOME", os.path.expanduser("~")), ".claude/state/relay-config")}
+            child_env = dict(child_env or {}, ANTHROPIC_BASE_URL=base_url, ANTHROPIC_AUTH_TOKEN=key,
+                             CLAUDE_CONFIG_DIR=os.path.join(os.environ.get("HOME", os.path.expanduser("~")),
+                                                            ".claude/state/relay-config"))
             _REDACTION_VALUES.add(key)
             os.makedirs(child_env["CLAUDE_CONFIG_DIR"], mode=0o700, exist_ok=True)
             os.chmod(child_env["CLAUDE_CONFIG_DIR"], 0o700)
@@ -1623,13 +1637,32 @@ def emit(reg):
 
 # ---------------------------------------------------------------- commands
 
+def resolve_repo_root(cwd):
+    """Return the main git repository root for cwd or a linked worktree, or None."""
+    try:
+        probe = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+        if probe.returncode == 0 and probe.stdout.strip():
+            common = os.path.abspath(os.path.join(cwd, probe.stdout.strip())).rstrip(os.sep)
+            if os.path.basename(common) == ".git":
+                return os.path.dirname(common)
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode == 0 and top.stdout.strip():
+            return os.path.abspath(top.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None
+
+
 def make_worktree(cwd, task_id):
-    probe = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if probe.returncode != 0:
+    head_probe = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"], capture_output=True, text=True)
+    if head_probe.returncode != 0:
         raise UsageError("--write needs a git repository at " + cwd)
-    repo = probe.stdout.strip()
-    path = os.path.join(repo, ".worktrees", task_id)
-    added = subprocess.run(["git", "-C", repo, "worktree", "add", "-b", "task/" + task_id, path, "HEAD"],
+    base_head = head_probe.stdout.strip()
+    main_repo = resolve_repo_root(cwd)
+    if not main_repo:
+        raise UsageError("--write needs a git repository at " + cwd)
+    path = os.path.join(main_repo, ".worktrees", task_id)
+    added = subprocess.run(["git", "-C", main_repo, "worktree", "add", "-b", "task/" + task_id, path, base_head],
                            capture_output=True, text=True)
     if added.returncode != 0:
         raise UsageError("git worktree add failed: " + (added.stderr or added.stdout).strip())
@@ -1748,6 +1781,10 @@ def cmd_start(args):
     cwd = os.path.abspath(args.cwd or os.getcwd())
     if not os.path.isdir(cwd):
         raise UsageError("cwd is not a directory: " + cwd)
+    if depth == 1 and args.write:
+        parent_reg = load_reg(os.environ.get("TASK_PARENT_ID", ""))
+        if parent_reg.get("worktree") is None:
+            raise UsageError("read-only L1 cannot start --write L2 tasks")
     worktree = make_worktree(cwd, task_id) if args.write else None
     watch_paths = resolve_watch_paths(args.watch, worktree or cwd)
     prompt = brief + ("" if brief.endswith("\n") else "\n") + "\n" + CONTRACT_FOOTER

@@ -2786,6 +2786,86 @@ class CoordinatorRoutingTests(RunnerCase):
         res_bad = self.task("resolve", "code", "--review-of", "impl-n")
         self.assertEqual(2, res_bad.returncode)
 
+    def _init_git_repo(self, name="repo"):
+        repo = Path(self.tmp.name) / name
+        repo.mkdir()
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "none"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "f").write_text("base\n")
+        subprocess.run(["git", "-C", str(repo), "add", "f"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        return repo
+
+    def test_l2_worktree_from_l1_worktree_is_flat_sibling_branched_from_l1_head(self):
+        repo = self._init_git_repo("wt-repo")
+        res_l1 = self.task("start", "l1", self.brief(), "--row", "coordinate",
+                           "--cwd", str(repo), "--write")
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        l1_wt = repo / ".worktrees" / "l1"
+        self.assertTrue(l1_wt.is_dir())
+        (l1_wt / "l1-file.txt").write_text("l1 commit\n")
+        subprocess.run(["git", "-C", str(l1_wt), "add", "l1-file.txt"], check=True)
+        subprocess.run(["git", "-C", str(l1_wt), "commit", "-m", "l1 work"], check=True, capture_output=True)
+        l1_head = subprocess.run(["git", "-C", str(l1_wt), "rev-parse", "HEAD"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+
+        res_l2 = self.task("start", "l2", self.brief(), "--row", "code",
+                           "--cwd", str(l1_wt), "--write",
+                           TASK_DEPTH="1", TASK_PARENT_ID="l1")
+        self.assertEqual(0, res_l2.returncode, res_l2.stdout + res_l2.stderr)
+        l2_wt = repo / ".worktrees" / "l2"
+        self.assertEqual(l2_wt.resolve(), Path(self.reg("l2")["worktree"]).resolve())
+        self.assertFalse((l1_wt / ".worktrees").exists())
+        self.assertTrue((l2_wt / "l1-file.txt").is_file())
+        l2_head = subprocess.run(["git", "-C", str(l2_wt), "rev-parse", "HEAD"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(l1_head, l2_head)
+        l1_status = subprocess.run(["git", "-C", str(l1_wt), "status", "--porcelain"],
+                                   check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual("", l1_status)
+
+    def test_task_repo_root_exported_to_worker_env(self):
+        repo = self._init_git_repo("env-repo")
+        res_l1 = self.task("start", "l1-env", self.brief(), "--row", "coordinate",
+                           "--cwd", str(repo), "--write")
+        self.assertEqual(0, res_l1.returncode, res_l1.stdout + res_l1.stderr)
+        l1_wt = repo / ".worktrees" / "l1-env"
+        res_l2 = self.task("start", "l2-env", self.brief(), "--row", "search",
+                           "--cwd", str(l1_wt), TASK_DEPTH="1", TASK_PARENT_ID="l1-env")
+        self.assertEqual(0, res_l2.returncode, res_l2.stdout + res_l2.stderr)
+        self.assertEqual(repo.resolve(), Path((self.fake_dir / "repo_root.2").read_text().strip()).resolve())
+
+    def test_worktree_snapshot_and_salvage_ignore_worktrees_task_and_progress(self):
+        mod = load_module()
+        repo = self._init_git_repo("snap-repo")
+        baseline = mod._worktree_snapshot(str(repo))
+        for d in (".worktrees", ".task", ".progress"):
+            (repo / d).mkdir()
+            (repo / d / "ignored.txt").write_text("x\n")
+        (repo / "real-change.txt").write_text("y\n")
+        after = mod._worktree_snapshot(str(repo))
+        self.assertIn("real-change.txt", after)
+        for d in (".worktrees", ".task", ".progress"):
+            self.assertNotIn("%s/ignored.txt" % d, after)
+        rows, truncated = mod._salvage_files(str(repo), baseline)
+        self.assertFalse(truncated)
+        joined = "\n".join(rows)
+        self.assertIn("real-change.txt", joined)
+        for d in (".worktrees", ".task", ".progress"):
+            self.assertNotIn(d, joined)
+
+    def test_readonly_l1_cannot_spawn_write_l2(self):
+        repo = self._init_git_repo("ro-repo")
+        self.write_reg("l1-ro", worker="gemini", model="gemini-4-neon-high", alias="neon",
+                       worktree=None, state="RUNNING")
+        res = self.task("start", "l2-write", self.brief(), "--row", "code",
+                        "--cwd", str(repo), "--write",
+                        TASK_DEPTH="1", TASK_PARENT_ID="l1-ro")
+        self.assertEqual(2, res.returncode)
+        self.assertIn("read-only L1", res.stderr)
+        self.assertFalse((repo / ".worktrees" / "l2-write").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
