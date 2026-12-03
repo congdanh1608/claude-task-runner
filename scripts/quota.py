@@ -12,6 +12,7 @@ import tempfile
 import time
 import argparse
 import unicodedata
+from typing import Dict
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -658,6 +659,90 @@ def codex_rows(root, switches, deadline=None, cache_path=None, now=None):
     if not rows:
         raise ValueError("no supported windows")
     return rows
+
+
+def _parse_local_reset(value):
+    if not isinstance(value, str) or not value or value.strip().lower() == "n/a":
+        return None
+    try:
+        return datetime.datetime.strptime(value.strip(), "%Y-%m-%d %H:%M").astimezone().timestamp()
+    except ValueError:
+        return None
+
+
+def _read_cached_gemini_windows(cache_dir: str, now_epoch: float) -> Dict[str, Dict[str, object]]:
+    try:
+        cached = read_json(os.path.join(cache_dir, "agy-quota.json"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cached, dict):
+        return {}
+    at = cached.get("at")
+    rows = cached.get("rows")
+    if not is_finite_number(at) or not isinstance(rows, list):
+        return {}
+    age = now_epoch - at
+    if age < 0 or age > AGY_CACHE_MAX_AGE:
+        return {}
+    windows: Dict[str, Dict[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        if row[0] != "Gemini" or row[3] not in ("5h", "weekly"):
+            continue
+        try:
+            left = max(0.0, min(100.0, float(str(row[2]).rstrip("%"))))
+        except ValueError:
+            continue
+        reset_at = _parse_local_reset(row[4])
+        reset = reset_at is not None and reset_at <= now_epoch
+        if reset:
+            left = 100.0
+        windows[row[3]] = {"left": left, "reset": reset, "reset_at": reset_at}
+    return windows
+
+
+def _read_cached_codex_windows(cache_dir: str, now_epoch: float) -> Dict[str, Dict[str, object]]:
+    try:
+        cached = read_json(os.path.join(cache_dir, "codex-quota.json"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cached, dict):
+        return {}
+    at = cached.get("at")
+    limits = cached.get("limits")
+    if not is_finite_number(at) or not isinstance(limits, dict):
+        return {}
+    age = now_epoch - at
+    windows: Dict[str, Dict[str, object]] = {}
+    for key in ("primary", "secondary"):
+        item = limits.get(key)
+        if not isinstance(item, dict) or not is_finite_number(item.get("used_percent")):
+            continue
+        window = codex_window(item.get("window_minutes", "?"))
+        if window not in ("5h", "weekly"):
+            continue
+        reset_at = parse_epoch(item.get("resets_at"))
+        reset = reset_at is not None and reset_at <= now_epoch
+        if reset:
+            left = 100.0
+        else:
+            left = percent_left(item["used_percent"])
+            if left <= 0 and age >= FRESH_READING_SECONDS and (reset_at is None or reset_at > now_epoch):
+                continue
+        windows[window] = {"left": left, "reset": reset, "reset_at": reset_at}
+    return windows
+
+
+def read_cached_pool_windows(provider, cache_dir=None, now=None) -> Dict[str, Dict[str, object]]:
+    """Read per-window cached quota for a provider without spawning any live CLI."""
+    resolved_dir = cache_dir or os.path.join(os.environ.get("HOME", HOME), ".claude/state")
+    now_epoch = time.time() if now is None else float(now)
+    if provider == "gemini":
+        return _read_cached_gemini_windows(resolved_dir, now_epoch)
+    if provider == "codex":
+        return _read_cached_codex_windows(resolved_dir, now_epoch)
+    return {}
 
 
 def _future_result(future, deadline):
